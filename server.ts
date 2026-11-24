@@ -9,6 +9,8 @@ import {
   listLocalSyncFolder,
   normalizeConfiguredSyncDir,
   readLocalSyncFile,
+  verifyExtensionDropToken,
+  writeLocalSyncFile,
 } from './server/syncFolder.ts';
 
 interface AuthedRequest extends Request {
@@ -16,7 +18,8 @@ interface AuthedRequest extends Request {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const STORE_PATH = path.resolve(process.cwd(), '.data', 'mmtb-server-state.json');
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.join(DATA_DIR, 'mmtb-server-state.json');
 
 const authService = new MmtbAuthAndDataService({
   storePath: STORE_PATH,
@@ -50,32 +53,87 @@ function getClientKey(req: Request): string {
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '30mb' }));
 
   // Public auth status (returns booleans + lastUpdatedAt metadata only, zero secrets)
   app.get('/api/auth/status', (_req, res) => {
     res.json(authService.getAuthStatus());
   });
 
-  // Public read-only extension version stamp so the local Chrome/Edge extension can auto-reload on GitHub updates
-  app.get('/api/extension/version', (_req, res) => {
+  // Extension version & direct local drop-sync status (syncDir returned only when local token matches)
+  app.options('/api/extension/version', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-MMTB-Ext-Token');
+    res.sendStatus(204);
+  });
+
+  app.get('/api/extension/version', (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store');
+    const tokenOk = verifyExtensionDropToken(DATA_DIR, req.header('x-mmtb-ext-token'));
     const versionFile = path.resolve(process.cwd(), 'MMTB_UzASBO_Extension', 'version.json');
+    let version = '2.2.0';
+    let buildId = '';
+    let updatedAt: string | null = null;
     try {
       if (fs.existsSync(versionFile)) {
         const parsed = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
-        res.json({
-          version: String(parsed.version || '2.1.0'),
-          buildId: String(parsed.buildId || ''),
-          updatedAt: parsed.updatedAt || null,
-        });
-        return;
+        version = String(parsed.version || version);
+        buildId = String(parsed.buildId || '');
+        updatedAt = parsed.updatedAt || null;
       }
     } catch {
-      // fallback below
+      // ignore
     }
-    res.json({ version: '2.1.0', buildId: '', updatedAt: null });
+    res.json({
+      version,
+      buildId,
+      updatedAt,
+      directSyncReady: tokenOk,
+      ...(tokenOk ? { syncDir: configuredSyncDir } : {}),
+    });
+  });
+
+  // Local token-authenticated direct file drop from Chrome/Edge extension background worker into MMTB_SYNC_DIR
+  app.options('/api/extension/drop-file', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-MMTB-Ext-Token');
+    res.sendStatus(204);
+  });
+
+  app.post('/api/extension/drop-file', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (!verifyExtensionDropToken(DATA_DIR, req.header('x-mmtb-ext-token'))) {
+      res.status(403).json({ error: 'Kengaytma tokeni mos kelmadi.' });
+      return;
+    }
+    const { fileName, textContent, base64 } = req.body || {};
+    if (typeof fileName !== 'string' || !fileName.trim()) {
+      res.status(400).json({ error: 'Fayl nomi ko‘rsatilmagan.' });
+      return;
+    }
+    let buf: Buffer;
+    if (typeof base64 === 'string' && base64.length > 0) {
+      buf = Buffer.from(base64, 'base64');
+    } else if (typeof textContent === 'string' && textContent.length > 0) {
+      buf = Buffer.from(textContent, 'utf8');
+    } else {
+      res.status(400).json({ error: 'Fayl tarkibi bo‘sh.' });
+      return;
+    }
+    const result = writeLocalSyncFile(configuredSyncDir, fileName.trim(), buf);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      fileName: result.name,
+      savedPath: result.savedPath,
+      bytes: result.bytes,
+    });
   });
 
   // One-time atomic first-run setup (locks immediately once claimed or when env secret is set)

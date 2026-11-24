@@ -6,7 +6,7 @@ import {
 } from './smetaDistribution';
 
 export const DEFAULT_SYNC_FOLDER_NAME = 'MMTB_UzASBO_Sync';
-export const EXTENSION_VERSION = '2.1.0';
+export const EXTENSION_VERSION = '2.2.0';
 
 export interface ExtensionBuildConfig {
   syncFolderName: string;
@@ -21,6 +21,7 @@ export interface ExtensionBuildConfig {
   bogchalar: KindergartenInfo[];
   buildId?: string;
   serverUrl?: string;
+  dropToken?: string;
 }
 
 export function sanitizeSyncSubfolderName(raw: string): string {
@@ -166,11 +167,13 @@ export function buildExtensionIcons(): Record<string, Uint8Array> {
 }
 
 /**
- * Pure builder returning all text files inside the Chrome/Edge Manifest V3 Extension (v2.1):
- * - Ultra-simple 2-button popup ("Markazni yuklash" & "32 ta MTT ni yuklash")
+ * Pure builder returning all text files inside the Chrome/Edge Manifest V3 Extension (v2.2):
+ * - Runs jobs inside background.js Service Worker so switching tabs or closing the popup NEVER stops downloads!
+ * - Real-time smooth progress bar (0% -> 100%) + Chrome toolbar badge percentage (%) visible from any tab
+ * - Verified UzASBO 32-MTT APIs (/api/adm/Account/GetAuthInfo, /api/idm/Account/SetOrganization, /api/salary/RequestReceivingCash)
+ * - Direct local server saving (POST /api/extension/drop-file) into MMTB_SYNC_DIR with zero permission prompts,
+ *   plus automatic fallback to Chrome Downloads/<syncFolderName>/
  * - Zero intrusive on-page banners on uzasbo.uz
- * - Automatic current year, today's date, current month, and ALL configured Treasury Account Groups
- * - Direct D:\ (or ANY custom disk folder) saving via File System Access API + IndexedDB handle persistence
  * - Automatic in-place reload when Windows server pulls a newer build from GitHub
  */
 export function buildExtensionTextFiles(config: ExtensionBuildConfig): Record<string, string> {
@@ -195,6 +198,7 @@ export function buildExtensionTextFiles(config: ExtensionBuildConfig): Record<st
     version: EXTENSION_VERSION,
     buildId: config.buildId || '',
     serverUrl: (config.serverUrl || 'http://localhost:3000').replace(/\/+$/, ''),
+    dropToken: config.dropToken || '',
     syncFolderName: safeFolder,
     includeSorovnoma: config.includeSorovnoma !== undefined ? config.includeSorovnoma : true,
     includePaymentRegistry: config.includePaymentRegistry !== undefined ? config.includePaymentRegistry : true,
@@ -212,8 +216,8 @@ export function buildExtensionTextFiles(config: ExtensionBuildConfig): Record<st
       name: 'MMTB UzASBO Avto-Yuklovchi',
       version: EXTENSION_VERSION,
       description:
-        'UzASBO.uz dan Markaz va 32 ta MTT ma’lumotlarini 1 bosishda tanlangan papkaga (jumladan D: diskka) avtomat saqlaydi.',
-      permissions: ['downloads', 'storage', 'activeTab', 'scripting'],
+        'UzASBO.uz dan Markaz va 32 ta MTT ma’lumotlarini orqa fonda jonli progress bilan 1 bosishda yuklaydi.',
+      permissions: ['downloads', 'storage', 'tabs', 'scripting'],
       host_permissions: [
         'https://uzasbo.uz/*',
         'http://localhost:3000/*',
@@ -241,8 +245,13 @@ export function buildExtensionTextFiles(config: ExtensionBuildConfig): Record<st
     2
   );
 
-  // Shared IndexedDB helper so popup.html & folder.html share the exact same FileSystemDirectoryHandle (D:\...)
-  const fsStoreJs = `// Shared IndexedDB store for persisting custom disk folder handles (e.g. D:\\MMTB_Sync)
+  // Works in BOTH Service Worker (background.js via importScripts) AND DOM (popup.html / folder.html)
+  const configJs = `// Auto-generated defaults from MMTB Smeta (v${EXTENSION_VERSION})
+globalThis.MMTB_EXT_DEFAULTS = ${JSON.stringify(embeddedDefaults, null, 2)};
+`;
+
+  // Shared IndexedDB helper for optional custom disk folder handle (fallback if local server is offline)
+  const fsStoreJs = `// Shared IndexedDB store for optional custom disk folder handles (e.g. D:\\MMTB_UzASBO_Sync)
 window.MMTB_FS = (() => {
   const DB_NAME = 'mmtb_uzasbo_ext_fs_v1';
   const STORE_NAME = 'handles';
@@ -325,7 +334,29 @@ window.MMTB_FS = (() => {
 })();
 `;
 
-  const backgroundJs = `// MMTB UzASBO Avto-Yuklovchi v2.0 — Background Service Worker (Fallback to Downloads/<syncFolder>/)
+  // MV3 Service Worker: runs Markaz & 32-MTT step-by-step in the background so switching tabs NEVER aborts!
+  const backgroundJs = `// MMTB UzASBO Avto-Yuklovchi v${EXTENSION_VERSION} — Background Job Runner & Direct Local Sync
+if (typeof importScripts === 'function') {
+  try { importScripts('config.js'); } catch {}
+}
+
+const DEFAULTS = globalThis.MMTB_EXT_DEFAULTS || {
+  syncFolderName: ${JSON.stringify(safeFolder)},
+  serverUrl: 'http://localhost:3000',
+  dropToken: '',
+  accountGroups: [],
+  bogchalar: [],
+  monthsUz: ${JSON.stringify(MONTHS_UZ)},
+  fallbackMarkazAcc: ${JSON.stringify(DEFAULT_MARKAZ_SETTLEMENT_ACCOUNT)},
+  fallbackMarkazId: ${JSON.stringify(DEFAULT_MARKAZ_SETTLEMENT_ACCOUNT_ID)},
+};
+
+let activeJobRunning = false;
+let cancelRequested = false;
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 function sanitizeSubfolder(raw) {
   const cleaned = String(raw || '')
@@ -335,7 +366,7 @@ function sanitizeSubfolder(raw) {
     .map((s) => s.trim().replace(/^\\.+|\\.+$/g, ''))
     .filter(Boolean)
     .join('/');
-  return cleaned || ${JSON.stringify(safeFolder)};
+  return cleaned || DEFAULTS.syncFolderName || ${JSON.stringify(safeFolder)};
 }
 
 function sanitizeFileName(raw) {
@@ -354,38 +385,988 @@ function utf8ToBase64(str) {
   return btoa(binary);
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== 'MMTB_SAVE_TO_FOLDER') return;
-
-  (async () => {
-    try {
-      const folder = sanitizeSubfolder(message.subfolder);
-      const fileName = sanitizeFileName(message.fileName);
-      const mimeType = message.mimeType || 'application/json;charset=utf-8';
-      const base64 =
-        typeof message.base64 === 'string' && message.base64.length > 0
-          ? message.base64
-          : utf8ToBase64(String(message.textContent || ''));
-
-      const dataUrl = 'data:' + mimeType + ';base64,' + base64;
-      const downloadId = await chrome.downloads.download({
-        url: dataUrl,
-        filename: folder + '/' + fileName,
-        conflictAction: 'uniquify',
-        saveAs: false,
-      });
-
-      sendResponse({ ok: true, downloadId, savedPath: 'Downloads/' + folder + '/' + fileName });
-    } catch (err) {
-      sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+function setBadge(text, color) {
+  try {
+    if (chrome && chrome.action) {
+      chrome.action.setBadgeText({ text: String(text || '') });
+      if (color) chrome.action.setBadgeBackgroundColor({ color });
     }
-  })();
+  } catch {}
+}
 
-  return true;
+async function setJobState(state) {
+  const next = Object.assign({ updatedAt: Date.now() }, state);
+  try {
+    await chrome.storage.local.set({ mmtbJobState: next });
+  } catch {}
+  if (next.status === 'running') {
+    const pct = Math.max(0, Math.min(99, Math.round(Number(next.percent) || 0)));
+    setBadge(pct + '%', '#0f766e');
+  } else if (next.status === 'done') {
+    setBadge('OK', '#059669');
+  } else if (next.status === 'error') {
+    setBadge('!', '#dc2626');
+  } else {
+    setBadge('', '#0f766e');
+  }
+}
+
+async function findUzasboTab(preferredTabId) {
+  if (preferredTabId) {
+    try {
+      const t = await chrome.tabs.get(preferredTabId);
+      if (t && t.id && t.url && t.url.startsWith('https://uzasbo.uz')) return t;
+    } catch {}
+  }
+  const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (activeTabs && activeTabs[0] && activeTabs[0].url && activeTabs[0].url.startsWith('https://uzasbo.uz')) {
+    return activeTabs[0];
+  }
+  const allUzasbo = await chrome.tabs.query({ url: 'https://uzasbo.uz/*' });
+  if (allUzasbo && allUzasbo.length > 0) return allUzasbo[0];
+  throw new Error('Brauzerda https://uzasbo.uz oynasi topilmadi. Avval uzasbo.uz ga kiring.');
+}
+
+async function execInTab(tabId, func, args) {
+  const res = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    func,
+    args,
+  });
+  return res && res[0] ? res[0].result : null;
+}
+
+// Saves directly into MMTB_SYNC_DIR via local MMTB server (zero prompts, works with popup closed!),
+// or falls back to Chrome Downloads/<syncFolderName>/ if local server is offline.
+async function saveFileFromBackground(fileName, payload) {
+  const safeName = sanitizeFileName(fileName);
+  if (DEFAULTS.serverUrl && DEFAULTS.dropToken) {
+    try {
+      const resp = await fetch(DEFAULTS.serverUrl + '/api/extension/drop-file', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-MMTB-Ext-Token': DEFAULTS.dropToken,
+        },
+        body: JSON.stringify({
+          fileName: safeName,
+          textContent: payload.textContent || '',
+          base64: payload.base64 || '',
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.ok) {
+          return data.savedPath || safeName;
+        }
+      }
+    } catch {
+      // fallback to Chrome downloads below
+    }
+  }
+
+  const folder = sanitizeSubfolder(DEFAULTS.syncFolderName);
+  const mimeType = payload.mimeType || 'application/json;charset=utf-8';
+  const base64 =
+    typeof payload.base64 === 'string' && payload.base64.length > 0
+      ? payload.base64
+      : utf8ToBase64(String(payload.textContent || ''));
+
+  const dataUrl = 'data:' + mimeType + ';base64,' + base64;
+  await chrome.downloads.download({
+    url: dataUrl,
+    filename: folder + '/' + safeName,
+    conflictAction: 'uniquify',
+    saveAs: false,
+  });
+  return 'Downloads/' + folder + '/' + safeName;
+}
+
+// =========================================================================
+// PAGE-CONTEXT MICRO-STEPS FOR 32-MTT (Verified UzASBO APIs!)
+// =========================================================================
+async function pageDiscoverMttOrgs(bogchalar) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json', 'lang-code': 'uz_latn' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) headers.Authorization = 'Bearer ' + jwt;
+
+  const tryApi = async (method, url, body) => {
+    try {
+      const opts = { method, credentials: 'include', headers };
+      if (body !== undefined) opts.body = JSON.stringify(body);
+      const r = await fetch(url, opts);
+      if (!r.ok) return null;
+      const t = await r.text();
+      try { return JSON.parse(t); } catch { return null; }
+    } catch {
+      return null;
+    }
+  };
+
+  const auth =
+    (await tryApi('GET', 'https://uzasbo.uz/api/adm/Account/GetAuthInfo')) ||
+    (await tryApi('GET', 'https://uzasbo.uz/api/idm/Account/GetAuthInfo'));
+  if (!auth) {
+    return { error: 'UzASBO tizimiga kirilmagan yoki GetAuthInfo javob bermadi.' };
+  }
+
+  const innMap = {};
+  for (const b of bogchalar) {
+    const d = String(b.inn || '').replace(/\\D/g, '');
+    if (d) innMap[d] = b;
+  }
+
+  const matchInn = (o) => {
+    if (!o || typeof o !== 'object') return null;
+    const direct = [o.inn, o.Inn, o.organizationInn, o.OrganizationInn, o.tin, o.Tin, o.stir, o.orgInn, o.code];
+    for (const c of direct) {
+      if (c !== undefined && c !== null) {
+        const d = String(c).replace(/\\D/g, '');
+        if (innMap[d]) return d;
+      }
+    }
+    for (const v of Object.values(o)) {
+      if (typeof v === 'string' && v.length >= 9 && v.length <= 240) {
+        const matches = v.match(/\\b\\d{9}\\b/g);
+        if (matches) {
+          for (const m of matches) {
+            if (innMap[m]) return m;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const extractOrgId = (o) => {
+    const id = o.organizationId ?? o.OrganizationId ?? o.orgId ?? o.id ?? o.Id ?? o.value ?? null;
+    return typeof id === 'number' || (typeof id === 'string' && id.trim() !== '') ? id : null;
+  };
+
+  const foundByNum = new Map();
+  const collect = (root) => {
+    const visited = new Set();
+    const walk = (node) => {
+      if (!node || typeof node !== 'object' || visited.has(node)) return;
+      visited.add(node);
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      const inn = matchInn(node);
+      const orgId = extractOrgId(node);
+      if (inn && orgId !== null) {
+        const info = innMap[inn];
+        if (info && !foundByNum.has(info.num)) {
+          foundByNum.set(info.num, {
+            orgId,
+            inn,
+            num: info.num,
+            acc22: String(info.acc22 || '').replace(/\\D/g, ''),
+            acc10: String(info.acc10 || '').replace(/\\D/g, ''),
+            name: node.name || node.fullName || node.shortName || node.text || info.num + '-MTT',
+          });
+        }
+      }
+      for (const v of Object.values(node)) {
+        if (v && typeof v === 'object') walk(v);
+      }
+    };
+    walk(root);
+  };
+
+  collect(auth);
+  if (foundByNum.size <= 1) {
+    const fallbacks = [
+      ['GET', 'https://uzasbo.uz/api/adm/Account/GetOrganizations'],
+      ['GET', 'https://uzasbo.uz/api/idm/Account/GetOrganizations'],
+      ['GET', 'https://uzasbo.uz/api/adm/Account/GetUserOrganizations'],
+      ['POST', 'https://uzasbo.uz/api/adm/Organization/GetAsSelectList', {}],
+      ['POST', 'https://uzasbo.uz/api/idm/Account/GetOrganizationList', {}],
+    ];
+    for (const fb of fallbacks) {
+      const extra = await tryApi(fb[0], fb[1], fb[2]);
+      if (extra) collect(extra);
+      if (foundByNum.size >= 5) break;
+    }
+  }
+
+  const userId =
+    auth.userId ??
+    auth.UserId ??
+    auth.id ??
+    auth.Id ??
+    (auth.user && (auth.user.id ?? auth.user.userId)) ??
+    null;
+
+  const targets = Array.from(foundByNum.values()).sort((a, b) => a.num - b.num);
+  if (targets.length === 0) {
+    return {
+      error: 'Bog‘chalar ro‘yxati topilmadi. 32 ta MTT akkaunti bilan kirganingizni tekshiring.',
+    };
+  }
+  return { userId, targets };
+}
+
+async function pageFetchSingleMtt(params) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json', 'lang-code': 'uz_latn' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) headers.Authorization = 'Bearer ' + jwt;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const tryApi = async (method, url, body) => {
+    try {
+      const opts = { method, credentials: 'include', headers };
+      if (body !== undefined) opts.body = JSON.stringify(body);
+      const r = await fetch(url, opts);
+      if (!r.ok) return null;
+      const t = await r.text();
+      try { return JSON.parse(t); } catch { return null; }
+    } catch {
+      return null;
+    }
+  };
+
+  const apiBase64 = async (url) => {
+    try {
+      const r = await fetch(url, { method: 'GET', credentials: 'include', headers });
+      if (!r.ok) return null;
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    } catch {
+      return null;
+    }
+  };
+
+  const parseDMY = (s) => {
+    const m = String(s || '').trim().match(/^(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})/);
+    return m ? { day: +m[1], month: +m[2], year: +m[3] } : null;
+  };
+
+  const matchesTargetMonth = (r) => {
+    if (params.targetMonth === 'all') return true;
+    const tMon = Number(params.targetMonth);
+    const t = String(r.requestReceivingCashTypeName || '').toLowerCase();
+    const isAvans = t.includes('аванс') || t.includes('avans');
+    const mp = parseDMY(r.monthOn);
+    const dp = parseDMY(r.docOn);
+    if (isAvans) return (mp ? mp.month : dp ? dp.month : -1) === tMon;
+    if (mp) return mp.month < 12 ? mp.month + 1 === tMon : tMon === 12;
+    if (dp) return dp.day >= 20 ? (dp.month < 12 ? dp.month + 1 === tMon : tMon === 12) : dp.month === tMon;
+    return false;
+  };
+
+  await tryApi('POST', 'https://uzasbo.uz/api/idm/Account/SetOrganization', {
+    UserId: params.userId,
+    OrganizationId: params.org.orgId,
+  });
+  await wait(250);
+
+  const accounts = await tryApi('POST', 'https://uzasbo.uz/api/adm/OrganizationSettlementAccount/GetAsSelectList', {});
+  let accId = null;
+  if (Array.isArray(accounts)) {
+    const exact = accounts.find((a) => String(a.code || '').replace(/\\D/g, '') === params.org.acc22);
+    const fallback = accounts.find((a) => String(a.code || '').replace(/\\D/g, '').startsWith('100022'));
+    accId = (exact || fallback || {}).value ?? null;
+  }
+
+  const allRows = [];
+  for (let page = 1; page <= 12; page++) {
+    const resp = await tryApi('POST', 'https://uzasbo.uz/api/fin/PaymentOrder/GetList', {
+      page,
+      pageSize: 500,
+      search: '',
+      sortBy: '',
+      total: 0,
+      orderType: 'asc',
+      id: null,
+      requestReceivingCashId: null,
+      startDate: '01.01.' + params.year,
+      endDate: params.endOfMonthUz,
+      orgSettlementAccountId: accId,
+      orgSettlementAccountCode: '',
+      paymentOrderTypeId: null,
+      paymentOrderType: '',
+      organizationInn: '',
+      docNumber: '',
+      allowedTransactionCode: '',
+      fromAmount: null,
+      toAmount: null,
+      itemOfExpenseCode: '',
+      payeeSettlementAccount: '',
+      details: '',
+      statusIds: [],
+      status: '',
+      acceptionOn: '',
+    });
+    const rows = (resp && (resp.rows || resp.data)) || [];
+    const total = (resp && resp.total) || rows.length;
+    allRows.push(...rows);
+    if (allRows.length >= total || rows.length === 0) break;
+    await wait(120);
+  }
+
+  let rqRows = [];
+  const sorovnomaFiles = [];
+  if (params.includeSorovnoma) {
+    const rq = await tryApi('POST', 'https://uzasbo.uz/api/salary/RequestReceivingCash/GetList', {
+      page: 1,
+      pageSize: 100,
+      search: '',
+      sortBy: '',
+      total: 0,
+      startDate: '01.01.' + params.year,
+      endDate: '31.12.' + params.year,
+      orderType: 'asc',
+      isScholarship: false,
+    });
+    rqRows = (rq && (rq.rows || rq.data)) || [];
+    const selectedReqs = rqRows.filter(matchesTargetMonth);
+    for (const req of selectedReqs) {
+      if (!req || !req.id) continue;
+      const t = String(req.requestReceivingCashTypeName || '').toLowerCase();
+      const kind = t.includes('аванс') || t.includes('avans') ? 'Avans' : 'Oylik';
+      const mLabel = params.targetMonth === 'all' ? (req.monthOn || 'Yil') : params.monthName;
+      const fileName = params.org.num + '_MTT_' + mLabel + '_' + kind + '_' + req.id + '.xlsx';
+      const b64 = await apiBase64('https://uzasbo.uz/api/salary/RequestReceivingCash/PrintAsExcel?id=' + req.id);
+      if (b64) {
+        sorovnomaFiles.push({
+          bogchaNum: params.org.num,
+          id: req.id,
+          fileName,
+          type: kind,
+          monthOn: req.monthOn || '',
+          docOn: req.docOn || '',
+          base64: b64,
+        });
+      }
+      await wait(150);
+    }
+  }
+
+  return { rows: allRows, rqRows, sorovnomaFiles };
+}
+
+// =========================================================================
+// PAGE-CONTEXT MICRO-STEPS FOR MARKAZ (Step-by-step live progress!)
+// =========================================================================
+async function pageResolveMarkazTargets(params) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const r = await fetch('https://uzasbo.uz/api/adm/OrganizationSettlementAccount/GetAsSelectList', {
+    method: 'POST',
+    credentials: 'include',
+    headers: hdrs,
+    body: '{}',
+  });
+  if (!r.ok) {
+    return { error: 'Markaz hisob raqamlari olinmadi (HTTP ' + r.status + '). Markaz loginida ekaningizni tekshiring.' };
+  }
+  const accList = await r.json();
+  const arr = Array.isArray(accList) ? accList : (accList && (accList.rows || accList.data)) || [];
+
+  const targets = [];
+  for (const g of params.accountGroups) {
+    const targetDigits = String(g.centralAccountCode || '').replace(/\\D/g, '');
+    let resolvedId = g.centralAccountId || null;
+    for (const item of arr) {
+      const txt = JSON.stringify(item);
+      if (targetDigits && txt.includes(targetDigits)) {
+        const idCand = Number(item.value || item.id);
+        if (idCand > 0) { resolvedId = idCand; break; }
+      }
+    }
+    if (resolvedId) {
+      targets.push({
+        name: g.name,
+        accountCode: g.centralAccountCode,
+        accountId: resolvedId,
+        suffix: String(g.centralAccountCode || '').replace(/\\D/g, '').slice(-5) || '72035',
+      });
+    }
+  }
+  if (targets.length === 0 && params.fallbackAccountId) {
+    targets.push({
+      name: 'Asosiy hisob raqam',
+      accountCode: params.fallbackAccountCode,
+      accountId: params.fallbackAccountId,
+      suffix: String(params.fallbackAccountCode || '').replace(/\\D/g, '').slice(-5) || '72035',
+    });
+  }
+  return { targets };
+}
+
+async function pageFetchMarkazForma2AndList(params) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const postJson = async (url, body) => {
+    const r = await fetch(url, { method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(body) });
+    if (!r.ok) return null;
+    return await r.json();
+  };
+
+  const f2Payload = {
+    startDate: '01.01.' + params.year,
+    endDate: params.todayUz,
+    page: 1,
+    pageSize: 500,
+    search: '',
+    sortBy: '',
+    orderType: 'asc',
+    orgSettlementAccountId: params.target.accountId,
+  };
+  const forma2 = await postJson('https://uzasbo.uz/api/fin-r/Report/GetReportFormN2', f2Payload);
+
+  let forma2ExcelBase64 = null;
+  if (params.downloadForma2Excel) {
+    const r = await fetch('https://uzasbo.uz/api/fin-r/Report/PrintReportFormN2', {
+      method: 'POST',
+      credentials: 'include',
+      headers: hdrs,
+      body: JSON.stringify(f2Payload),
+    });
+    if (r.ok) {
+      const buf = new Uint8Array(await r.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      }
+      forma2ExcelBase64 = btoa(bin);
+    }
+  }
+
+  const treasHeaders = [];
+  for (let page = 1; page <= 15; page++) {
+    const listRes = await postJson('https://uzasbo.uz/api/treas/TreasBudget/GetList', {
+      page,
+      pageSize: 50,
+      search: '',
+      financeYear: params.year,
+      settlementAccountCode: params.target.accountCode,
+      settlementAccountId: params.target.accountId,
+      budgetTypeId: null,
+      sort: '',
+      order: 'asc',
+      orderType: '',
+      total: 0,
+    });
+    const rows = (listRes && (listRes.rows || listRes.data)) || [];
+    if (!rows.length) break;
+    treasHeaders.push(...rows);
+    if (rows.length < 50) break;
+  }
+
+  return { forma2, forma2ExcelBase64, treasHeaders };
+}
+
+async function pageFetchTreasDetailsBatch(rowsBatch) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const out = [];
+  for (const row of rowsBatch) {
+    let detail = null;
+    if (row && row.id) {
+      try {
+        const r = await fetch('https://uzasbo.uz/api/treas/TreasBudget/Get/' + row.id, {
+          method: 'GET',
+          credentials: 'include',
+          headers: hdrs,
+        });
+        if (r.ok) detail = await r.json();
+      } catch {}
+    }
+    out.push(Object.assign({}, row, { detail }));
+  }
+  return out;
+}
+
+async function pageFetchMarkazPaymentRegistry(params) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const paymentRegistry = [];
+  for (let page = 1; page <= 20; page++) {
+    const r = await fetch('https://uzasbo.uz/api/fin/PaymentRegistry/GetList', {
+      method: 'POST',
+      credentials: 'include',
+      headers: hdrs,
+      body: JSON.stringify({
+        page,
+        pageSize: 200,
+        search: '',
+        sortBy: '',
+        total: 0,
+        startDate: '01.01.' + params.year,
+        endDate: params.endOfMonthUz,
+        orderType: 'asc',
+        requestReceivingCashId: null,
+        orgSettlementAccountId: params.accountId,
+        paymentOrderTypeId: null,
+        contractorInn: '',
+        docNumber: '',
+        allowedTransactionCode: '',
+        fromAmount: null,
+        toAmount: null,
+        itemOfExpenseCode: '',
+        payeeSettlementAccount: '',
+        details: '',
+        statusId: null,
+        acceptionOn: '',
+        id: '',
+      }),
+    });
+    if (!r.ok) break;
+    const pr = await r.json();
+    const rows = (pr && (pr.rows || pr.data)) || [];
+    if (!rows.length) break;
+    paymentRegistry.push(...rows);
+    if (rows.length < 200) break;
+  }
+  return paymentRegistry;
+}
+
+// =========================================================================
+// BACKGROUND JOB ORCHESTRATORS (Survive popup close & tab switches!)
+// =========================================================================
+async function runMtt32Job(job) {
+  const startedAt = Date.now();
+  await setJobState({
+    status: 'running',
+    mode: 'mtt32',
+    percent: 2,
+    step: 'UzASBO oynasi tekshirilmoqda...',
+    detail: 'Boshqa sahifaga o‘tsangiz ham yuklash to‘xtamaydi',
+    startedAt,
+  });
+
+  const tab = await findUzasboTab(job.tabId);
+  await setJobState({
+    status: 'running',
+    mode: 'mtt32',
+    percent: 5,
+    step: '32 ta bog‘cha ro‘yxati olinmoqda (GetAuthInfo)...',
+    detail: job.monthName + ' ' + job.year,
+    startedAt,
+  });
+
+  const disc = await execInTab(tab.id, pageDiscoverMttOrgs, [DEFAULTS.bogchalar]);
+  if (!disc || disc.error || !Array.isArray(disc.targets) || disc.targets.length === 0) {
+    throw new Error((disc && disc.error) || '32 ta MTT topilmadi. Bog‘chalar loginida ekaningizni tekshiring.');
+  }
+
+  const targets = disc.targets;
+  const result = {
+    type: 'uzasbo_32_mtt_bundle',
+    exportedAt: new Date().toISOString(),
+    year: job.year,
+    endDate: job.endOfMonthUz,
+    targetMonth: job.targetMonth,
+    mttCount: targets.length,
+    kindergartens: {},
+    sorovnomaLists: {},
+    sorovnomaFiles: [],
+  };
+
+  let totalPayRows = 0;
+  for (let i = 0; i < targets.length; i++) {
+    if (cancelRequested) {
+      await setJobState({
+        status: 'cancelled',
+        mode: 'mtt32',
+        percent: Math.round((i / targets.length) * 100),
+        step: 'Yuklash bekor qilindi',
+        detail: i + ' / ' + targets.length + ' ta bog‘chada to‘xtatildi',
+        startedAt,
+        finishedAt: Date.now(),
+      });
+      return;
+    }
+
+    const org = targets[i];
+    const pct = 6 + Math.round(((i + 0.2) / targets.length) * 86);
+    await setJobState({
+      status: 'running',
+      mode: 'mtt32',
+      percent: pct,
+      step: '[' + (i + 1) + '/' + targets.length + '] ' + org.num + '-MTT yuklanmoqda...',
+      detail: 'To‘lov: ' + totalPayRows + ' · So‘rovnoma: ' + result.sorovnomaFiles.length,
+      startedAt,
+    });
+
+    const data = await execInTab(tab.id, pageFetchSingleMtt, [{
+      userId: disc.userId,
+      org,
+      year: job.year,
+      endOfMonthUz: job.endOfMonthUz,
+      targetMonth: job.targetMonth,
+      monthName: job.monthName,
+      includeSorovnoma: job.includeSorovnoma,
+    }]);
+
+    if (data) {
+      result.kindergartens[String(org.num)] = data.rows || [];
+      result.sorovnomaLists[String(org.num)] = data.rqRows || [];
+      if (Array.isArray(data.sorovnomaFiles)) {
+        result.sorovnomaFiles.push(...data.sorovnomaFiles);
+      }
+      totalPayRows += (data.rows || []).length;
+    }
+
+    const donePct = 6 + Math.round(((i + 1) / targets.length) * 86);
+    await setJobState({
+      status: 'running',
+      mode: 'mtt32',
+      percent: donePct,
+      step: '[' + (i + 1) + '/' + targets.length + '] ' + org.num + '-MTT tayyor',
+      detail: 'To‘lov: ' + totalPayRows + ' · So‘rovnoma: ' + result.sorovnomaFiles.length,
+      startedAt,
+    });
+    await sleep(120);
+  }
+
+  await setJobState({
+    status: 'running',
+    mode: 'mtt32',
+    percent: 95,
+    step: 'Fayl sinxron papkaga saqlanmoqda...',
+    detail: targets.length + ' ta MTT · To‘lov: ' + totalPayRows + ' · So‘rovnoma: ' + result.sorovnomaFiles.length,
+    startedAt,
+  });
+
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  const jsonName = 'uzasbo_32_mtt_' + job.year + '_' + job.monthName + '_' + stamp + '.json';
+  const savedPath = await saveFileFromBackground(jsonName, {
+    textContent: JSON.stringify(result, null, 2),
+    mimeType: 'application/json;charset=utf-8',
+  });
+
+  await setJobState({
+    status: 'done',
+    mode: 'mtt32',
+    percent: 100,
+    step: 'Tayyor! 32 ta MTT yuklandi',
+    detail: '✓ ' + savedPath + '\\nMTT: ' + targets.length + ' | To‘lov: ' + totalPayRows + ' | So‘rovnoma: ' + result.sorovnomaFiles.length,
+    startedAt,
+    finishedAt: Date.now(),
+  });
+}
+
+async function runMarkazJob(job) {
+  const startedAt = Date.now();
+  await setJobState({
+    status: 'running',
+    mode: 'markaz',
+    percent: 2,
+    step: 'UzASBO oynasi tekshirilmoqda...',
+    detail: 'Boshqa sahifaga o‘tsangiz ham yuklash to‘xtamaydi',
+    startedAt,
+  });
+
+  const tab = await findUzasboTab(job.tabId);
+  await setJobState({
+    status: 'running',
+    mode: 'markaz',
+    percent: 6,
+    step: 'Markaz hisob raqamlari aniqlanmoqda...',
+    detail: job.todayUz,
+    startedAt,
+  });
+
+  const resolved = await execInTab(tab.id, pageResolveMarkazTargets, [{
+    accountGroups: DEFAULTS.accountGroups,
+    fallbackAccountCode: DEFAULTS.fallbackMarkazAcc,
+    fallbackAccountId: DEFAULTS.fallbackMarkazId,
+  }]);
+  if (!resolved || resolved.error || !Array.isArray(resolved.targets) || resolved.targets.length === 0) {
+    throw new Error((resolved && resolved.error) || 'Markaz hisob raqamlari topilmadi.');
+  }
+
+  const targets = resolved.targets;
+  const savedLines = [];
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+
+  for (let gIdx = 0; gIdx < targets.length; gIdx++) {
+    if (cancelRequested) {
+      await setJobState({
+        status: 'cancelled',
+        mode: 'markaz',
+        percent: Math.round((gIdx / targets.length) * 100),
+        step: 'Yuklash bekor qilindi',
+        detail: savedLines.join('\\n') || 'To‘xtatildi',
+        startedAt,
+        finishedAt: Date.now(),
+      });
+      return;
+    }
+
+    const t = targets[gIdx];
+    const basePct = 10 + Math.round((gIdx / targets.length) * 85);
+    const spanPct = Math.max(15, Math.round(85 / targets.length));
+
+    await setJobState({
+      status: 'running',
+      mode: 'markaz',
+      percent: basePct + Math.round(spanPct * 0.1),
+      step: t.name + ' (' + t.suffix + '): Forma №2 va smetalar ro‘yxati...',
+      detail: 'Hisob raqam ' + (gIdx + 1) + ' / ' + targets.length,
+      startedAt,
+    });
+
+    const f2AndList = await execInTab(tab.id, pageFetchMarkazForma2AndList, [{
+      year: job.year,
+      todayUz: job.todayUz,
+      downloadForma2Excel: job.downloadForma2Excel,
+      target: t,
+    }]);
+
+    const forma2 = f2AndList ? f2AndList.forma2 : null;
+    const forma2ExcelBase64 = f2AndList ? f2AndList.forma2ExcelBase64 : null;
+    const treasHeaders = (f2AndList && f2AndList.treasHeaders) || [];
+    const f2Count = forma2 && Array.isArray(forma2.rows) ? forma2.rows.length : 0;
+
+    // Fetch TreasBudget details in batches of 5 so progress bar glides smoothly!
+    const treasBudgets = [];
+    const batchSize = 5;
+    for (let i = 0; i < treasHeaders.length; i += batchSize) {
+      if (cancelRequested) break;
+      const chunk = treasHeaders.slice(i, i + batchSize);
+      const batchPct = basePct + Math.round(spanPct * (0.2 + 0.5 * (i / Math.max(1, treasHeaders.length))));
+      await setJobState({
+        status: 'running',
+        mode: 'markaz',
+        percent: batchPct,
+        step: t.name + ' (' + t.suffix + '): G‘azna smetalari (' + Math.min(i + batchSize, treasHeaders.length) + '/' + treasHeaders.length + ')...',
+        detail: 'Forma №2: ' + f2Count + ' qator',
+        startedAt,
+      });
+      const resBatch = await execInTab(tab.id, pageFetchTreasDetailsBatch, [chunk]);
+      if (Array.isArray(resBatch)) treasBudgets.push(...resBatch);
+    }
+
+    if (cancelRequested) continue;
+
+    let paymentRegistry = [];
+    if (job.includePaymentRegistry) {
+      await setJobState({
+        status: 'running',
+        mode: 'markaz',
+        percent: basePct + Math.round(spanPct * 0.78),
+        step: t.name + ' (' + t.suffix + '): To‘lovlar reestri yuklanmoqda...',
+        detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length,
+        startedAt,
+      });
+      const pr = await execInTab(tab.id, pageFetchMarkazPaymentRegistry, [{
+        year: job.year,
+        endOfMonthUz: job.endOfMonthUz,
+        accountId: t.accountId,
+      }]);
+      if (Array.isArray(pr)) paymentRegistry = pr;
+    }
+
+    if (f2Count === 0 && treasBudgets.length === 0 && paymentRegistry.length === 0) continue;
+
+    await setJobState({
+      status: 'running',
+      mode: 'markaz',
+      percent: basePct + Math.round(spanPct * 0.92),
+      step: t.name + ' (' + t.suffix + '): Papkaga saqlanmoqda...',
+      detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length + ' · To‘lov: ' + paymentRegistry.length,
+      startedAt,
+    });
+
+    const bundle = {
+      type: 'uzasbo_markaz_bundle',
+      exportedAt: new Date().toISOString(),
+      year: job.year,
+      endDate: job.todayUz,
+      groupName: t.name,
+      settlementAccountCode: t.accountCode,
+      orgSettlementAccountId: t.accountId,
+      forma2,
+      treasBudgets,
+      paymentRegistry,
+    };
+
+    const jsonName = 'uzasbo_markaz_' + t.suffix + '_' + job.year + '_' + stamp + '.json';
+    const savedPath = await saveFileFromBackground(jsonName, {
+      textContent: JSON.stringify(bundle, null, 2),
+      mimeType: 'application/json;charset=utf-8',
+    });
+    savedLines.push(
+      '✓ ' + savedPath + ' (F2:' + f2Count + ', G‘azna:' + treasBudgets.length + ', To‘lov:' + paymentRegistry.length + ')'
+    );
+
+    if (forma2ExcelBase64) {
+      const xlsmName = 'uzasbo_forma2_' + t.suffix + '_' + job.year + '_' + stamp + '.xlsm';
+      await saveFileFromBackground(xlsmName, {
+        base64: forma2ExcelBase64,
+        mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12',
+      });
+    }
+  }
+
+  if (savedLines.length === 0) {
+    throw new Error('Markaz ma’lumotlari topilmadi. Markaz akkaunti bilan kirganingizni tekshiring.');
+  }
+
+  await setJobState({
+    status: 'done',
+    mode: 'markaz',
+    percent: 100,
+    step: 'Tayyor! Markaz ma’lumotlari saqlandi',
+    detail: savedLines.join('\\n'),
+    startedAt,
+    finishedAt: Date.now(),
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message) return;
+
+  if (message.type === 'MMTB_CANCEL_JOB') {
+    cancelRequested = true;
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (message.type === 'MMTB_START_JOB') {
+    if (activeJobRunning) {
+      sendResponse({ ok: false, error: 'Yuklash jarayoni allaqachon ketmoqda.' });
+      return;
+    }
+    activeJobRunning = true;
+    cancelRequested = false;
+    sendResponse({ ok: true });
+
+    (async () => {
+      try {
+        if (message.mode === 'markaz') {
+          await runMarkazJob(message.job);
+        } else {
+          await runMtt32Job(message.job);
+        }
+      } catch (err) {
+        await setJobState({
+          status: 'error',
+          mode: message.mode || 'mtt32',
+          percent: 0,
+          step: 'Xatolik yuz berdi',
+          detail: String(err && err.message ? err.message : err),
+          finishedAt: Date.now(),
+        });
+      } finally {
+        activeJobRunning = false;
+        cancelRequested = false;
+      }
+    })();
+    return;
+  }
+
+  if (message.type === 'MMTB_SAVE_TO_FOLDER') {
+    (async () => {
+      try {
+        const savedPath = await saveFileFromBackground(message.fileName, message);
+        sendResponse({ ok: true, savedPath });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    })();
+    return true;
+  }
 });
 `;
 
-  // Dedicated folder picker page (opens as an extension tab so Windows Explorer folder dialog never closes the popup!)
+  // Dedicated folder picker page (for fallback use when local server is not running)
   const folderHtml = `<!doctype html>
 <html lang="uz">
 <head>
@@ -412,11 +1393,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       overflow: hidden;
       box-shadow: 0 12px 32px rgba(15, 23, 42, .08);
     }
-    .top {
-      background: #0f766e;
-      color: #fff;
-      padding: 18px 20px;
-    }
+    .top { background: #0f766e; color: #fff; padding: 18px 20px; }
     .top h1 { font-size: 16px; font-weight: 700; }
     .top p { font-size: 12px; color: #ccfbf1; margin-top: 4px; }
     .body { padding: 20px; display: flex; flex-direction: column; gap: 14px; font-size: 13px; }
@@ -441,12 +1418,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     .btn-primary:hover { background: #115e59; }
     .btn-secondary { background: #fff; color: #334155; border: 1px solid #cbd5e1; }
     .btn-secondary:hover { background: #f8fafc; }
-    .msg {
-      padding: 10px 12px;
-      border-radius: 8px;
-      font-size: 12px;
-      display: none;
-    }
+    .msg { padding: 10px 12px; border-radius: 8px; font-size: 12px; display: none; }
     .msg.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
     .msg.err { display: block; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
     .note { font-size: 11.5px; color: #64748b; line-height: 1.5; }
@@ -456,27 +1428,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   <div class="card">
     <div class="top">
       <h1>Saqlash papkasini tanlang (D: disk yoki istalgan joy)</h1>
-      <p>UzASBO fayllari har safar to‘g‘ridan-to‘g‘ri shu papkaga so‘rovsiz tushadi</p>
+      <p>Mahalliy MMTB server yoniq bo‘lsa fayllar avtomatik .env dagi MMTB_SYNC_DIR papkasiga tushadi</p>
     </div>
     <div class="body">
       <div class="current">
-        Hozirgi papka: <strong id="currentLabel">Downloads/${safeFolder} (standart)</strong>
+        Zaxira papka: <strong id="currentLabel">Downloads/${safeFolder} (standart)</strong>
       </div>
-
       <button id="btnPick" class="btn btn-primary" type="button">
-        Kompyuterdan papka tanlash (masalan: D:\\MMTB_Sync)
+        Kompyuterdan papka tanlash (masalan: D:\\MMTB_UzASBO_Sync)
       </button>
-
       <button id="btnReset" class="btn btn-secondary" type="button">
         Standart Downloads/${safeFolder} ga qaytarish
       </button>
-
       <div id="msgBox" class="msg"></div>
-
       <p class="note">
-        1) Yuqoridagi tugmani bosib <b>D:</b> diskdagi o‘zingiz xohlagan papkani tanlang va <b>«Выбор папки / Select Folder»</b> ni bosing.<br />
-        2) Brauzer «Edit files / Fayllarni yozishga ruxsat» so‘rasa <b>Ruxsat berish (Allow)</b> ni bosing.<br />
-        3) Shundan keyin bu oynani yopib, <b>uzasbo.uz</b> da bemalol 1 bosishda yuklayvering!
+        Kompyuteringizda MMTB Smeta serveri (<b>localhost:3000</b>) ishlab turganda, kengaytma qo‘shimcha ruxsat so‘ramasdan to‘g‘ridan-to‘g‘ri <b>.env</b> da ko‘rsatilgan <b>MMTB_SYNC_DIR</b> papkasiga yozadi.
       </p>
     </div>
   </div>
@@ -488,7 +1454,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 `;
 
   const folderJs = `(() => {
-  const DEFAULTS = window.MMTB_EXT_DEFAULTS;
+  const DEFAULTS = globalThis.MMTB_EXT_DEFAULTS;
   const currentLabel = document.getElementById('currentLabel');
   const msgBox = document.getElementById('msgBox');
   const btnPick = document.getElementById('btnPick');
@@ -518,26 +1484,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
       const perm = await handle.requestPermission({ mode: 'readwrite' });
       if (perm !== 'granted') {
-        showMsg('err', 'Papkaga yozishga ruxsat berilmadi. Qayta urinib ko‘ring.');
+        showMsg('err', 'Papkaga yozishga ruxsat berilmadi.');
         return;
       }
       await window.MMTB_FS.saveDirectoryHandle(handle);
-      if (chrome && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({ mmtbCustomDirName: handle.name });
-      }
       await refreshLabel();
-      showMsg('ok', 'Tayyor! «' + handle.name + '» papkasi ulandi. Endi uzasbo.uz da 1 bosishda yuklashingiz mumkin — bu oynani yopishingiz mumkin.');
+      showMsg('ok', 'Tayyor! «' + handle.name + '» papkasi saqlandi.');
     } catch (err) {
       if (err && err.name === 'AbortError') return;
-      showMsg('err', 'Papkani tanlashda xatolik: ' + (err && err.message ? err.message : String(err)));
+      showMsg('err', 'Xatolik: ' + (err && err.message ? err.message : String(err)));
     }
   });
 
   btnReset.addEventListener('click', async () => {
     await window.MMTB_FS.clearDirectoryHandle();
-    if (chrome && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.remove('mmtbCustomDirName');
-    }
     await refreshLabel();
     showMsg('ok', 'Standart Downloads/' + DEFAULTS.syncFolderName + ' papkasiga qaytarildi.');
   });
@@ -546,7 +1506,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 })();
 `;
 
-  // ULTRA-CLEAN 2-BUTTON POPUP (Zero mandatory inputs!)
+  // ULTRA-CLEAN 2-BUTTON POPUP WITH LIVE ANIMATED PROGRESS BAR!
   const popupHtml = `<!doctype html>
 <html lang="uz">
 <head>
@@ -555,7 +1515,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      width: 340px;
+      width: 355px;
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       background: #f8fafc;
       color: #0f172a;
@@ -582,18 +1542,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     .action-btn {
       width: 100%;
-      padding: 13px 14px;
+      padding: 12px 14px;
       border-radius: 10px;
       border: none;
       text-align: left;
       cursor: pointer;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 2px;
       transition: transform .08s, opacity .15s;
     }
     .action-btn:active { transform: scale(.99); }
-    .action-btn:disabled { opacity: .55; cursor: not-allowed; }
+    .action-btn:disabled { opacity: .5; cursor: not-allowed; }
     .action-btn .title { font-size: 13.5px; font-weight: 700; }
     .action-btn .desc { font-size: 11px; opacity: .88; }
     .btn-markaz { background: #0f766e; color: #fff; }
@@ -601,20 +1561,103 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     .btn-mtt { background: #0f172a; color: #fff; }
     .btn-mtt:hover:not(:disabled) { background: #1e293b; }
 
+    .progress-card {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .progress-card.done { border-color: #6ee7b7; background: #ecfdf5; }
+    .progress-card.error { border-color: #fca5a5; background: #fef2f2; }
+    .progress-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .progress-step {
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f172a;
+      line-height: 1.3;
+    }
+    .progress-card.done .progress-step { color: #065f46; }
+    .progress-card.error .progress-step { color: #991b1b; }
+    .progress-pct {
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #0f766e;
+      background: #f0fdfa;
+      border: 1px solid #99f6e4;
+      padding: 2px 7px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+    .progress-card.done .progress-pct { color: #065f46; background: #d1fae5; border-color: #6ee7b7; }
+    .progress-card.error .progress-pct { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+    .bar-track {
+      width: 100%;
+      height: 8px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #0d9488, #0f766e);
+      border-radius: 999px;
+      transition: width .25s ease;
+    }
+    .progress-card.done .bar-fill { background: #059669; }
+    .progress-card.error .bar-fill { background: #dc2626; }
+    .progress-detail {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      color: #334155;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 92px;
+      overflow-y: auto;
+      line-height: 1.4;
+    }
+    .progress-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bg-hint { font-size: 10.5px; color: #64748b; }
+    .cancel-btn {
+      padding: 4px 9px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #b91c1c;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .cancel-btn:hover { background: #fee2e2; }
+
     .folder-bar {
       background: #fff;
       border: 1px solid #e2e8f0;
       border-radius: 10px;
-      padding: 9px 11px;
+      padding: 8px 11px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
     }
     .folder-info { min-width: 0; }
-    .folder-label { font-size: 10.5px; color: #64748b; }
+    .folder-label { font-size: 10px; color: #64748b; }
     .folder-name {
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       font-family: ui-monospace, Menlo, monospace;
       color: #0f172a;
@@ -622,9 +1665,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .folder-ok { color: #047857; }
     .folder-btn {
-      padding: 6px 9px;
-      font-size: 11px;
+      padding: 5px 8px;
+      font-size: 10.5px;
       font-weight: 600;
       color: #0f766e;
       background: #f0fdfa;
@@ -635,19 +1679,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       flex-shrink: 0;
     }
     .folder-btn:hover { background: #ccfbf1; }
-
-    .status {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11px;
-      background: #0f172a;
-      color: #e2e8f0;
-      border-radius: 9px;
-      padding: 9px 10px;
-      max-height: 115px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      line-height: 1.45;
-    }
 
     details.extra {
       background: #fff;
@@ -690,7 +1721,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       <h1>MMTB UzASBO</h1>
       <div class="sub" id="autoPeriodBadge">Avto: joriy sana va oy</div>
     </div>
-    <span class="badge">v2.1</span>
+    <span class="badge">v${EXTENSION_VERSION.slice(0, 3)}</span>
   </div>
 
   <div class="body">
@@ -704,15 +1735,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       <span class="desc">To‘lov hujjatlari + joriy oy so‘rovnomalari</span>
     </button>
 
+    <div id="progressCard" class="progress-card">
+      <div class="progress-top">
+        <div id="progressStep" class="progress-step">Tayyor — kerakli tugmani bosing</div>
+        <span id="progressPct" class="progress-pct">0%</span>
+      </div>
+      <div class="bar-track">
+        <div id="progressFill" class="bar-fill"></div>
+      </div>
+      <div id="progressDetail" class="progress-detail">Yuklash orqa fonda ishlaydi — boshqa sahifaga o‘tsangiz ham to‘xtamaydi.</div>
+      <div id="progressFoot" class="progress-foot" style="display:none;">
+        <span class="bg-hint">Boshqa tabga o‘tishingiz mumkin (fon rejimida)</span>
+        <button id="btnCancel" class="cancel-btn" type="button">Bekor qilish</button>
+      </div>
+    </div>
+
     <div class="folder-bar">
       <div class="folder-info">
         <div class="folder-label">Saqlash papkasi</div>
-        <div class="folder-name" id="folderDisplay">Downloads/${safeFolder}</div>
+        <div class="folder-name" id="folderDisplay">Tekshirilmoqda...</div>
       </div>
       <button id="btnChooseFolder" class="folder-btn" type="button">Papkani tanlash (D:\\)</button>
     </div>
-
-    <div id="statusBox" class="status">Tayyor. uzasbo.uz da kerakli tugmani bosing.</div>
 
     <details class="extra">
       <summary>Qo‘shimcha sozlamalar (ixtiyoriy)</summary>
@@ -750,39 +1794,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 </html>
 `;
 
-  const configJs = `// Auto-generated defaults from MMTB Smeta (includes all configured Treasury Account Groups)
-window.MMTB_EXT_DEFAULTS = ${JSON.stringify(embeddedDefaults, null, 2)};
-`;
-
-  const popupJs = `// MMTB UzASBO Avto-Yuklovchi v2.0 — 2-Button Zero-Config Popup Controller
-// Auto-detects current year, current month, today's date, and ALL Markaz account groups.
-// Writes directly to user's chosen D:\\ folder (via FileSystemDirectoryHandle in IndexedDB) or falls back to Downloads/.
-
+  const popupJs = `// MMTB UzASBO Avto-Yuklovchi v${EXTENSION_VERSION} — Live Progress Bar Popup Controller
 (() => {
-  const DEFAULTS = window.MMTB_EXT_DEFAULTS;
+  const DEFAULTS = globalThis.MMTB_EXT_DEFAULTS;
   const $ = (id) => document.getElementById(id);
 
   const btnMarkaz = $('btnMarkaz');
   const btnMtt32 = $('btnMtt32');
+  const btnCancel = $('btnCancel');
   const btnChooseFolder = $('btnChooseFolder');
   const folderDisplay = $('folderDisplay');
   const autoPeriodBadge = $('autoPeriodBadge');
-  const statusBox = $('statusBox');
+  const progressCard = $('progressCard');
+  const progressStep = $('progressStep');
+  const progressPct = $('progressPct');
+  const progressFill = $('progressFill');
+  const progressDetail = $('progressDetail');
+  const progressFoot = $('progressFoot');
   const monthSelect = $('monthSelect');
   const yearOverride = $('yearOverride');
   const chkF2Excel = $('chkF2Excel');
   const chkPayReg = $('chkPayReg');
   const chkSorovnoma = $('chkSorovnoma');
 
-  function log(msg) {
-    statusBox.textContent = msg;
-  }
+  let currentJobStatus = 'idle';
 
   function pad2(n) {
     return String(n).padStart(2, '0');
   }
 
-  // Always computes fresh live date/year/month automatically
   function getAutoPeriod() {
     const now = new Date();
     const customYear = Number(yearOverride.value);
@@ -817,17 +1857,130 @@ window.MMTB_EXT_DEFAULTS = ${JSON.stringify(embeddedDefaults, null, 2)};
     return prefs;
   }
 
-  async function refreshFolderUI() {
-    const handle = await window.MMTB_FS.loadDirectoryHandle();
-    if (handle) {
-      const perm = await handle.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt');
-      folderDisplay.textContent = handle.name + (perm === 'granted' ? ' (Tanlangan)' : ' (Ruxsat kerak)');
-      btnChooseFolder.textContent = perm === 'granted' ? 'O‘zgartirish' : 'Ruxsat berish';
-    } else {
+  function renderJobState(state) {
+    if (!state) return;
+    currentJobStatus = state.status || 'idle';
+    const pct = Math.max(0, Math.min(100, Math.round(Number(state.percent) || 0)));
+    progressCard.className = 'progress-card' + (state.status === 'done' ? ' done' : state.status === 'error' ? ' error' : '');
+    progressStep.textContent = state.step || 'Tayyor — kerakli tugmani bosing';
+    progressPct.textContent = pct + '%';
+    progressFill.style.width = pct + '%';
+    progressDetail.textContent = state.detail || '';
+
+    const isRunning = state.status === 'running';
+    btnMarkaz.disabled = isRunning;
+    btnMtt32.disabled = isRunning;
+    progressFoot.style.display = isRunning ? 'flex' : 'none';
+  }
+
+  async function checkServerAndAutoUpdate() {
+    let directReady = false;
+    if (DEFAULTS.serverUrl) {
+      try {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
+        const headers = {};
+        if (DEFAULTS.dropToken) headers['X-MMTB-Ext-Token'] = DEFAULTS.dropToken;
+        const resp = await fetch(DEFAULTS.serverUrl + '/api/extension/version', {
+          cache: 'no-store',
+          headers,
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (timer) clearTimeout(timer);
+        if (resp.ok) {
+          const info = await resp.json();
+          if (info && info.directSyncReady && info.syncDir) {
+            directReady = true;
+            folderDisplay.textContent = info.syncDir + ' (Avto-server ✓)';
+            folderDisplay.className = 'folder-name folder-ok';
+            btnChooseFolder.style.display = 'none';
+          }
+          if (
+            currentJobStatus !== 'running' &&
+            DEFAULTS.buildId &&
+            info &&
+            info.buildId &&
+            info.buildId !== DEFAULTS.buildId &&
+            chrome &&
+            chrome.runtime &&
+            typeof chrome.runtime.reload === 'function'
+          ) {
+            renderJobState({
+              status: 'running',
+              percent: 100,
+              step: 'Yangi kengaytma versiyasi (' + (info.version || 'yangi') + ') yuklanmoqda...',
+              detail: 'Bir soniyada avtomatik yangilanadi',
+            });
+            setTimeout(() => {
+              try { chrome.runtime.reload(); } catch {}
+            }, 350);
+            return;
+          }
+        }
+      } catch {
+        // Server offline -> fallback label below
+      }
+    }
+
+    if (!directReady) {
+      btnChooseFolder.style.display = '';
+      folderDisplay.className = 'folder-name';
       folderDisplay.textContent = 'Downloads/' + DEFAULTS.syncFolderName;
-      btnChooseFolder.textContent = 'Papkani tanlash (D:\\\\)';
     }
   }
+
+  function startJob(mode) {
+    const prefs = saveOptionalPrefs();
+    const p = getAutoPeriod();
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tabId = tabs && tabs[0] ? tabs[0].id : null;
+      chrome.runtime.sendMessage(
+        {
+          type: 'MMTB_START_JOB',
+          mode,
+          job: {
+            tabId,
+            year: p.year,
+            todayUz: p.todayUz,
+            endOfMonthUz: p.endOfMonthUz,
+            targetMonth: p.targetMonth,
+            monthName: p.monthName,
+            includeSorovnoma: prefs.includeSorovnoma,
+            includePaymentRegistry: prefs.includePaymentRegistry,
+            downloadForma2Excel: prefs.downloadForma2Excel,
+          },
+        },
+        (resp) => {
+          if (chrome.runtime.lastError) {
+            renderJobState({
+              status: 'error',
+              percent: 0,
+              step: 'Fon xizmatiga ulanib bo‘lmadi',
+              detail: chrome.runtime.lastError.message,
+            });
+            return;
+          }
+          if (resp && !resp.ok && resp.error) {
+            renderJobState({
+              status: 'error',
+              percent: 0,
+              step: 'Boshlab bo‘lmadi',
+              detail: resp.error,
+            });
+          }
+        }
+      );
+    });
+  }
+
+  btnMarkaz.addEventListener('click', () => startJob('markaz'));
+  btnMtt32.addEventListener('click', () => startJob('mtt32'));
+  btnCancel.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'MMTB_CANCEL_JOB' });
+  });
+  btnChooseFolder.addEventListener('click', () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL('folder.html') });
+  });
 
   function initUI() {
     const autoOpt = document.createElement('option');
@@ -856,554 +2009,43 @@ window.MMTB_EXT_DEFAULTS = ${JSON.stringify(embeddedDefaults, null, 2)};
     };
 
     if (chrome && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.get(['mmtbExtPrefsV2'], (res) => applyState((res && res.mmtbExtPrefsV2) || {}));
+      chrome.storage.local.get(['mmtbExtPrefsV2', 'mmtbJobState'], (res) => {
+        applyState((res && res.mmtbExtPrefsV2) || {});
+        if (res && res.mmtbJobState) {
+          renderJobState(res.mmtbJobState);
+        }
+        checkServerAndAutoUpdate();
+      });
+
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && changes.mmtbJobState && changes.mmtbJobState.newValue) {
+          renderJobState(changes.mmtbJobState.newValue);
+        }
+      });
     } else {
       applyState({});
+      checkServerAndAutoUpdate();
     }
 
     [monthSelect, yearOverride, chkF2Excel, chkPayReg, chkSorovnoma].forEach((el) => {
       el.addEventListener('change', saveOptionalPrefs);
       el.addEventListener('input', saveOptionalPrefs);
     });
-
-    refreshFolderUI();
-    checkForAutoUpdate();
   }
-
-  // Checks local MMTB server for a newer unpacked extension build (auto-updated from GitHub via START_SERVER.bat)
-  async function checkForAutoUpdate() {
-    if (!DEFAULTS.buildId || !DEFAULTS.serverUrl || !chrome || !chrome.runtime || typeof chrome.runtime.reload !== 'function') {
-      return;
-    }
-    try {
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
-      const resp = await fetch(DEFAULTS.serverUrl + '/api/extension/version', {
-        cache: 'no-store',
-        signal: ctrl ? ctrl.signal : undefined,
-      });
-      if (timer) clearTimeout(timer);
-      if (!resp.ok) return;
-      const info = await resp.json();
-      if (info && info.buildId && info.buildId !== DEFAULTS.buildId) {
-        log('Yangi kengaytma versiyasi (' + (info.version || 'yangi') + ') topildi — avtomatik yangilanmoqda...');
-        setTimeout(() => {
-          try { chrome.runtime.reload(); } catch {}
-        }, 350);
-      }
-    } catch {
-      // Local server offline — silently continue normal work
-    }
-  }
-
-  // Open dedicated folder picker tab (so Windows Explorer dialog never closes the popup!)
-  btnChooseFolder.addEventListener('click', () => {
-    chrome.tabs.create({ url: chrome.runtime.getURL('folder.html') });
-  });
-
-  async function getActiveUzasboTab() {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const tab = tabs && tabs[0];
-    if (!tab || !tab.id || !tab.url || !tab.url.startsWith('https://uzasbo.uz')) {
-      throw new Error('Avval brauzerda https://uzasbo.uz oynasini ochib kiring.');
-    }
-    return tab;
-  }
-
-  // Resolves custom D:\\ folder handle if granted; otherwise falls back to Chrome Downloads/<syncFolder>/
-  async function acquireTargetHandle() {
-    const handle = await window.MMTB_FS.loadDirectoryHandle();
-    if (!handle) return null;
-    try {
-      let perm = await handle.queryPermission({ mode: 'readwrite' });
-      if (perm !== 'granted') {
-        perm = await handle.requestPermission({ mode: 'readwrite' });
-      }
-      return perm === 'granted' ? handle : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function saveViaChromeDownloads(fileName, payload) {
-    return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage(
-        Object.assign({ type: 'MMTB_SAVE_TO_FOLDER', subfolder: DEFAULTS.syncFolderName, fileName }, payload),
-        (resp) => {
-          if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
-            return;
-          }
-          if (!resp || !resp.ok) {
-            reject(new Error((resp && resp.error) || 'Faylni saqlashda xatolik'));
-            return;
-          }
-          resolve(resp.savedPath);
-        }
-      );
-    });
-  }
-
-  async function saveOutputFile(dirHandle, fileName, payload) {
-    if (dirHandle) {
-      return await window.MMTB_FS.writeFileToHandle(dirHandle, fileName, payload);
-    }
-    return await saveViaChromeDownloads(fileName, payload);
-  }
-
-  function setBusy(busy) {
-    btnMarkaz.disabled = busy;
-    btnMtt32.disabled = busy;
-  }
-
-  // Page-context runner for MARKAZ profile — automatically loops over ALL active account groups!
-  async function runMarkazAutoInPage(params) {
-    const getToken = () => {
-      for (const s of [localStorage, sessionStorage]) {
-        for (let i = 0; i < s.length; i++) {
-          const v = s.getItem(s.key(i));
-          if (v && v.startsWith('eyJ') && v.length > 60) return v;
-        }
-      }
-      return '';
-    };
-    const token = getToken();
-    const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
-    if (token) hdrs.Authorization = 'Bearer ' + token;
-
-    const postJson = async (url, body) => {
-      const r = await fetch(url, { method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(body) });
-      if (!r.ok) return null;
-      return await r.json();
-    };
-    const getJson = async (url) => {
-      const r = await fetch(url, { method: 'GET', credentials: 'include', headers: hdrs });
-      if (!r.ok) return null;
-      return await r.json();
-    };
-
-    const accList = await postJson('https://uzasbo.uz/api/adm/OrganizationSettlementAccount/GetAsSelectList', {});
-    const arr = Array.isArray(accList) ? accList : (accList && (accList.rows || accList.data)) || [];
-
-    const targets = [];
-    for (const g of params.accountGroups) {
-      const targetDigits = String(g.centralAccountCode || '').replace(/\\D/g, '');
-      let resolvedId = g.centralAccountId || null;
-      for (const item of arr) {
-        const txt = JSON.stringify(item);
-        if (targetDigits && txt.includes(targetDigits)) {
-          const idCand = Number(item.value || item.id);
-          if (idCand > 0) { resolvedId = idCand; break; }
-        }
-      }
-      if (resolvedId) {
-        targets.push({
-          name: g.name,
-          accountCode: g.centralAccountCode,
-          accountId: resolvedId,
-        });
-      }
-    }
-
-    if (targets.length === 0 && params.fallbackAccountId) {
-      targets.push({
-        name: 'Asosiy hisob raqam',
-        accountCode: params.fallbackAccountCode,
-        accountId: params.fallbackAccountId,
-      });
-    }
-
-    const outputs = [];
-    for (const t of targets) {
-      const f2Payload = {
-        startDate: '01.01.' + params.year,
-        endDate: params.todayUz,
-        page: 1,
-        pageSize: 500,
-        search: '',
-        sortBy: '',
-        orderType: 'asc',
-        orgSettlementAccountId: t.accountId,
-      };
-      const forma2 = await postJson('https://uzasbo.uz/api/fin-r/Report/GetReportFormN2', f2Payload);
-
-      let forma2ExcelBase64 = null;
-      if (params.downloadForma2Excel) {
-        const r = await fetch('https://uzasbo.uz/api/fin-r/Report/PrintReportFormN2', {
-          method: 'POST',
-          credentials: 'include',
-          headers: hdrs,
-          body: JSON.stringify(f2Payload),
-        });
-        if (r.ok) {
-          const buf = new Uint8Array(await r.arrayBuffer());
-          let bin = '';
-          for (let i = 0; i < buf.length; i += 0x8000) {
-            bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-          }
-          forma2ExcelBase64 = btoa(bin);
-        }
-      }
-
-      const treasBudgets = [];
-      for (let page = 1; page <= 15; page++) {
-        const listRes = await postJson('https://uzasbo.uz/api/treas/TreasBudget/GetList', {
-          page,
-          pageSize: 50,
-          search: '',
-          financeYear: params.year,
-          settlementAccountCode: t.accountCode,
-          settlementAccountId: t.accountId,
-          budgetTypeId: null,
-          sort: '',
-          order: 'asc',
-          orderType: '',
-          total: 0,
-        });
-        const rows = (listRes && (listRes.rows || listRes.data)) || [];
-        if (!rows.length) break;
-        for (const row of rows) {
-          let detail = null;
-          if (row && row.id) {
-            detail = await getJson('https://uzasbo.uz/api/treas/TreasBudget/Get/' + row.id);
-          }
-          treasBudgets.push(Object.assign({}, row, { detail }));
-        }
-        if (rows.length < 50) break;
-      }
-
-      const paymentRegistry = [];
-      if (params.includePaymentRegistry) {
-        for (let page = 1; page <= 20; page++) {
-          const pr = await postJson('https://uzasbo.uz/api/fin/PaymentRegistry/GetList', {
-            page,
-            pageSize: 200,
-            search: '',
-            sortBy: '',
-            total: 0,
-            startDate: '01.01.' + params.year,
-            endDate: params.endOfMonthUz,
-            orderType: 'asc',
-            requestReceivingCashId: null,
-            orgSettlementAccountId: t.accountId,
-            paymentOrderTypeId: null,
-            contractorInn: '',
-            docNumber: '',
-            allowedTransactionCode: '',
-            fromAmount: null,
-            toAmount: null,
-            itemOfExpenseCode: '',
-            payeeSettlementAccount: '',
-            details: '',
-            statusId: null,
-            acceptionOn: '',
-            id: '',
-          });
-          const rows = (pr && (pr.rows || pr.data)) || [];
-          if (!rows.length) break;
-          paymentRegistry.push(...rows);
-          if (rows.length < 200) break;
-        }
-      }
-
-      const f2Count = forma2 && Array.isArray(forma2.rows) ? forma2.rows.length : 0;
-      if (f2Count === 0 && treasBudgets.length === 0 && paymentRegistry.length === 0) continue;
-
-      const bundle = {
-        type: 'uzasbo_markaz_bundle',
-        exportedAt: new Date().toISOString(),
-        year: params.year,
-        endDate: params.todayUz,
-        groupName: t.name,
-        settlementAccountCode: t.accountCode,
-        orgSettlementAccountId: t.accountId,
-        forma2,
-        treasBudgets,
-        paymentRegistry,
-      };
-
-      outputs.push({
-        suffix: String(t.accountCode || '').replace(/\\D/g, '').slice(-5) || '72035',
-        groupName: t.name,
-        bundleJson: JSON.stringify(bundle, null, 2),
-        forma2ExcelBase64,
-        counts: {
-          forma2: f2Count,
-          treasBudgets: treasBudgets.length,
-          paymentRegistry: paymentRegistry.length,
-        },
-      });
-    }
-
-    return outputs;
-  }
-
-  // Page-context runner for 32-MTT profile (auto current year + auto current month)
-  async function runMtt32AutoInPage(params) {
-    const getToken = () => {
-      for (const s of [localStorage, sessionStorage]) {
-        for (let i = 0; i < s.length; i++) {
-          const v = s.getItem(s.key(i));
-          if (v && v.startsWith('eyJ') && v.length > 60) return v;
-        }
-      }
-      return '';
-    };
-    const token = getToken();
-    const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
-    if (token) hdrs.Authorization = 'Bearer ' + token;
-
-    const authResp = await fetch('https://uzasbo.uz/api/Account/GetAuthInfo', { credentials: 'include', headers: hdrs });
-    if (!authResp.ok) throw new Error('GetAuthInfo xatoligi: ' + authResp.status);
-    const authJson = await authResp.json();
-
-    const foundOrgs = [];
-    const seen = new Set();
-    const walk = (node) => {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) { node.forEach(walk); return; }
-      const id = Number(node.organizationId || node.id || 0);
-      const inn = String(node.inn || node.organizationInn || '').replace(/\\D/g, '');
-      if (id > 0 && inn.length === 9 && !seen.has(id)) {
-        seen.add(id);
-        foundOrgs.push({ id, inn, name: node.shortName || node.fullName || node.name || String(id) });
-      }
-      Object.values(node).forEach(walk);
-    };
-    walk(authJson);
-
-    const innToNum = {};
-    params.bogchalar.forEach((b) => { innToNum[String(b.inn)] = b.num; });
-    const targetOrgs = foundOrgs.filter((o) => innToNum[o.inn]);
-
-    const allRows = [];
-    const sorovnomalar = [];
-
-    for (const org of targetOrgs) {
-      const mttNum = innToNum[org.inn];
-      await fetch('https://uzasbo.uz/api/Account/ChangeOrganization', {
-        method: 'POST',
-        credentials: 'include',
-        headers: hdrs,
-        body: JSON.stringify({ organizationId: org.id }),
-      }).catch(() => {});
-
-      const payResp = await fetch('https://uzasbo.uz/api/fin/PaymentOrder/GetList', {
-        method: 'POST',
-        credentials: 'include',
-        headers: hdrs,
-        body: JSON.stringify({
-          page: 1,
-          pageSize: 1000,
-          startDate: '01.01.' + params.year,
-          endDate: params.endOfMonthUz,
-          orderType: 'asc',
-        }),
-      });
-      if (payResp.ok) {
-        const payJson = await payResp.json();
-        const rows = (payJson && (payJson.rows || payJson.data)) || [];
-        rows.forEach((r) => {
-          r.__mttNum = mttNum;
-          r.__orgInn = org.inn;
-          allRows.push(r);
-        });
-      }
-
-      if (params.includeSorovnoma) {
-        const reqResp = await fetch('https://uzasbo.uz/api/fin/RequestReceivingCash/GetList', {
-          method: 'POST',
-          credentials: 'include',
-          headers: hdrs,
-          body: JSON.stringify({
-            page: 1,
-            pageSize: 100,
-            startDate: '01.01.' + params.year,
-            endDate: params.endOfMonthUz,
-            orderType: 'desc',
-          }),
-        });
-        if (reqResp.ok) {
-          const reqJson = await reqResp.json();
-          const reqRows = (reqJson && (reqJson.rows || reqJson.data)) || [];
-          for (const rr of reqRows) {
-            if (!rr || !rr.id) continue;
-            const dStr = String(rr.docOn || rr.acceptionOn || '');
-            const dm = dStr.match(/(\\d{2})\\.(\\d{2})\\.(\\d{4})/);
-            if (params.targetMonth !== 'all' && dm) {
-              const day = Number(dm[1]);
-              const mon = Number(dm[2]);
-              const tMon = Number(params.targetMonth);
-              const prevMon = tMon === 1 ? 12 : tMon - 1;
-              const matches = (mon === tMon && day <= 25) || (mon === prevMon && day >= 20);
-              if (!matches) continue;
-            }
-            const xResp = await fetch('https://uzasbo.uz/api/fin/RequestReceivingCash/PrintAsExcel?id=' + rr.id, {
-              credentials: 'include',
-              headers: hdrs,
-            });
-            if (xResp.ok) {
-              const buf = new Uint8Array(await xResp.arrayBuffer());
-              let bin = '';
-              for (let i = 0; i < buf.length; i += 0x8000) {
-                bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-              }
-              sorovnomalar.push({
-                id: rr.id,
-                mttNum,
-                fileName: 'sorovnoma_' + mttNum + '_MTT_' + rr.id + '.xlsx',
-                docOn: dStr,
-                base64: btoa(bin),
-              });
-            }
-          }
-        }
-      }
-    }
-
-    const bundle = {
-      type: 'uzasbo_32_mtt_bundle',
-      exportedAt: new Date().toISOString(),
-      year: params.year,
-      endDate: params.endOfMonthUz,
-      targetMonth: params.targetMonth,
-      mttCount: targetOrgs.length,
-      rows: allRows,
-      sorovnomalar,
-    };
-
-    return {
-      bundleJson: JSON.stringify(bundle, null, 2),
-      counts: {
-        mttCount: targetOrgs.length,
-        rows: allRows.length,
-        sorovnomalar: sorovnomalar.length,
-      },
-    };
-  }
-
-  btnMarkaz.addEventListener('click', async () => {
-    const prefs = saveOptionalPrefs();
-    const p = getAutoPeriod();
-    setBusy(true);
-    try {
-      const dirHandle = await acquireTargetHandle();
-      const tab = await getActiveUzasboTab();
-      log('Markaz yuklanmoqda (' + p.todayUz + ') — barcha X/R lar tekshirilmoqda...');
-
-      const exec = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: 'MAIN',
-        func: runMarkazAutoInPage,
-        args: [{
-          year: p.year,
-          todayUz: p.todayUz,
-          endOfMonthUz: p.endOfMonthUz,
-          accountGroups: DEFAULTS.accountGroups,
-          fallbackAccountCode: DEFAULTS.fallbackMarkazAcc,
-          fallbackAccountId: DEFAULTS.fallbackMarkazId,
-          includePaymentRegistry: prefs.includePaymentRegistry,
-          downloadForma2Excel: prefs.downloadForma2Excel,
-        }],
-      });
-      const outputs = exec && exec[0] && exec[0].result;
-      if (!Array.isArray(outputs) || outputs.length === 0) {
-        throw new Error('Markaz ma’lumotlari topilmadi. Markaz akkaunti bilan kirganingizni tekshiring.');
-      }
-
-      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-      const lines = [];
-      for (const out of outputs) {
-        const jsonName = 'uzasbo_markaz_' + out.suffix + '_' + p.year + '_' + stamp + '.json';
-        const savedPath = await saveOutputFile(dirHandle, jsonName, {
-          textContent: out.bundleJson,
-          mimeType: 'application/json;charset=utf-8',
-        });
-        lines.push(
-          '✓ ' + savedPath + ' (F2:' + out.counts.forma2 + ', G‘azna:' + out.counts.treasBudgets + ', To‘lov:' + out.counts.paymentRegistry + ')'
-        );
-        if (out.forma2ExcelBase64) {
-          const xlsmName = 'uzasbo_forma2_' + out.suffix + '_' + p.year + '_' + stamp + '.xlsm';
-          await saveOutputFile(dirHandle, xlsmName, {
-            base64: out.forma2ExcelBase64,
-            mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12',
-          });
-        }
-      }
-      await refreshFolderUI();
-      log('Tayyor! Saqlandi:\\n' + lines.join('\\n'));
-    } catch (err) {
-      log('Xatolik: ' + (err && err.message ? err.message : String(err)));
-    } finally {
-      setBusy(false);
-    }
-  });
-
-  btnMtt32.addEventListener('click', async () => {
-    const prefs = saveOptionalPrefs();
-    const p = getAutoPeriod();
-    setBusy(true);
-    try {
-      const dirHandle = await acquireTargetHandle();
-      const tab = await getActiveUzasboTab();
-      log('32 ta MTT yuklanmoqda (' + p.monthName + ' ' + p.year + ')...');
-
-      const exec = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: 'MAIN',
-        func: runMtt32AutoInPage,
-        args: [{
-          year: p.year,
-          endOfMonthUz: p.endOfMonthUz,
-          targetMonth: p.targetMonth,
-          includeSorovnoma: prefs.includeSorovnoma,
-          bogchalar: DEFAULTS.bogchalar,
-        }],
-      });
-      const res = exec && exec[0] && exec[0].result;
-      if (!res) throw new Error('32 MTT ma’lumotlari olinmadi.');
-
-      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-      const jsonName = 'uzasbo_32_mtt_' + p.year + '_' + p.monthName + '_' + stamp + '.json';
-      const savedPath = await saveOutputFile(dirHandle, jsonName, {
-        textContent: res.bundleJson,
-        mimeType: 'application/json;charset=utf-8',
-      });
-      await refreshFolderUI();
-      log(
-        'Tayyor! Saqlandi:\\n✓ ' + savedPath +
-        '\\nMTT: ' + res.counts.mttCount + ' | To‘lov: ' + res.counts.rows + ' | So‘rovnoma: ' + res.counts.sorovnomalar
-      );
-    } catch (err) {
-      log('Xatolik: ' + (err && err.message ? err.message : String(err)));
-    } finally {
-      setBusy(false);
-    }
-  });
 
   initUI();
 })();
 `;
 
-  const readmeTxt = `MMTB UzASBO AVTO-YUKLOVCHI v2.1 — 2 TUGMALI + AVTO-YANGILANUVCHI KENGAYTMA
-==========================================================================
+  const readmeTxt = `MMTB UzASBO AVTO-YUKLOVCHI v${EXTENSION_VERSION} — FON REJIMIDA + JONLI PROGRESS BAR
+=============================================================================
 
-YANGILIKLAR (v2.1):
-- UzASBO sahifasida ortiqcha suzuvchi yozuvlar olib tashlandi — sahifa 100% toza.
-- Windows server (START_SERVER.bat) GitHub'dan yangilanganda D:\\MMTB_Smeta\\MMTB_UzASBO_Extension
-  papkasi ham avtomatik yangilanadi va kengaytma o'zi qayta yuklanadi (D: disk ruxsati saqlanib qoladi).
-- Sana, oy, yil va hisob raqamni har safar tanlash SHART EMAS — hammasi avtomat aniqlanadi.
-- Faqat 2 ta tugma:
-   1) "Markazni yuklash" -> Markaz loginida bosing (barcha X/R lar avtomat tortiladi)
-   2) "32 ta MTT ni yuklash" -> Bog'chalar loginida bosing (to'lovlar + joriy oy so'rovnomalari)
-
-BIR MARTALIK O'RNATISH (AVTO-YANGILANISH UCHUN):
-1. Kompyuteringizda START_SERVER.bat ni bir marta ishga tushiring — u loyiha ichida
-   MMTB_UzASBO_Extension papkasini yaratadi.
-2. Chrome/Edge da chrome://extensions oching -> Developer mode yoqing -> Load unpacked
-   tugmasi orqali D:\\MMTB_Smeta\\MMTB_UzASBO_Extension papkasini TANLANG (faqat 1 marta!).
-3. Tepada M belgisini bosing va "Papkani tanlash (D:\\)" orqali saqlash papkangizni tanlang.
-4. Shundan keyin GitHub'ga push qilganingizda ham dastur, ham kengaytma avtomatik yangilanadi!
+YANGILIKLAR (v${EXTENSION_VERSION}):
+- Boshqa sahifaga (tabga) o'tsangiz yoki popupni yopsangiz ham yuklash TO'XTAMAYDI!
+  Barcha jarayon background.js (Service Worker) da ishlaydi va M belgisida foiz (%) ko'rinib turadi.
+- Qaysi bog'cha (1/32 ... 32/32) yoki Markaz hisob raqami yuklanayotgani jonli progress bar bilan ko'rinadi.
+- 32 ta MTT uchun barcha UzASBO API lari (GetAuthInfo, SetOrganization, PaymentOrder, RequestReceivingCash) to'g'rilandi.
+- Mahalliy MMTB server (localhost:3000) orqali ruxsat so'ramasdan to'g'ridan-to'g'ri D:\\MMTB_UzASBO_Sync ga saqlaydi.
 `;
 
   return {

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getOrCreateExtensionDropToken } from '../server/syncFolder.ts';
 import { buildDefaultTreasuryAccountGroups, DEFAULT_BOGCHALAR } from '../src/lib/bogchalar';
 import {
   buildExtensionIcons,
@@ -18,14 +19,18 @@ export interface ExportUnpackedExtensionResult {
 
 /**
  * Generates (or updates in-place) the unpacked Chrome/Edge extension directory
- * (`MMTB_UzASBO_Extension/`) with a deterministic content hash `buildId` so Chrome/Edge
- * keeps the same Extension ID + D:\ folder permissions and auto-reloads on updates.
+ * (`MMTB_UzASBO_Extension/`) with a deterministic content hash `buildId` and local
+ * `.data/ext-drop-token.txt` so Chrome/Edge saves directly into MMTB_SYNC_DIR even
+ * while the popup is closed and auto-reloads seamlessly on GitHub updates.
  */
 export function exportUnpackedExtension(
   projectRoot = process.cwd(),
   serverUrl = 'http://localhost:3000'
 ): ExportUnpackedExtensionResult {
   const outDir = path.resolve(projectRoot, 'MMTB_UzASBO_Extension');
+  const dataDir = path.resolve(projectRoot, '.data');
+  const dropToken = getOrCreateExtensionDropToken(dataDir);
+
   const baseConfig = {
     syncFolderName: DEFAULT_SYNC_FOLDER_NAME,
     includeSorovnoma: true,
@@ -34,6 +39,7 @@ export function exportUnpackedExtension(
     accountGroups: buildDefaultTreasuryAccountGroups(DEFAULT_BOGCHALAR),
     bogchalar: DEFAULT_BOGCHALAR,
     serverUrl,
+    dropToken,
   };
 
   // Compute deterministic buildId over extension contents so identical builds never trigger spurious reloads
@@ -90,7 +96,10 @@ const isDirectRun =
   path.resolve(process.argv[1]).endsWith(path.join('scripts', 'export-extension.ts'));
 
 if (isDirectRun) {
-  const res = exportUnpackedExtension(process.cwd(), process.env.MMTB_LOCAL_SERVER_URL || 'http://localhost:3000');
+  const res = exportUnpackedExtension(
+    process.cwd(),
+    process.env.MMTB_LOCAL_SERVER_URL || 'http://localhost:3000'
+  );
   console.log(
     `[MMTB Extension] Yangilandi: ${res.outDir} (v${res.version}, build ${res.buildId}, ${res.fileCount} fayl)`
   );

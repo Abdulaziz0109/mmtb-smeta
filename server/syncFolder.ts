@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -116,3 +117,63 @@ export function readLocalSyncFile(
   }
   return { ok: true, buffer: fs.readFileSync(safePath), name: fileName };
 }
+
+export function writeLocalSyncFile(
+  dirPath: string,
+  fileName: string,
+  buffer: Buffer
+): { ok: true; savedPath: string; name: string; bytes: number } | { ok: false; status: number; error: string } {
+  const resolvedDir = normalizeConfiguredSyncDir(dirPath);
+  const safePath = resolveSafeSyncFilePath(resolvedDir, fileName);
+  if (!safePath) {
+    return { ok: false, status: 400, error: 'Noto‘g‘ri yoki ruxsat etilmagan fayl nomi.' };
+  }
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { ok: false, status: 400, error: 'Bo‘sh fayl saqlanmaydi.' };
+  }
+  if (buffer.length > MAX_SYNC_FILE_BYTES) {
+    return { ok: false, status: 413, error: 'Fayl hajmi 25 MB chegarasidan katta.' };
+  }
+  fs.mkdirSync(resolvedDir, { recursive: true });
+  const tmpPath = path.join(resolvedDir, `.tmp-${Date.now()}-${Math.random().toString(16).slice(2)}.part`);
+  fs.writeFileSync(tmpPath, buffer);
+  fs.renameSync(tmpPath, safePath);
+  return { ok: true, savedPath: safePath, name: fileName, bytes: buffer.length };
+}
+
+const EXT_TOKEN_FILE = 'ext-drop-token.txt';
+
+export function getOrCreateExtensionDropToken(dataDir: string): string {
+  const resolvedDataDir = path.resolve(dataDir);
+  const tokenPath = path.join(resolvedDataDir, EXT_TOKEN_FILE);
+  try {
+    if (fs.existsSync(tokenPath)) {
+      const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+      if (/^[a-f0-9]{48,128}$/i.test(existing)) return existing;
+    }
+  } catch {
+    // regenerate below
+  }
+  fs.mkdirSync(resolvedDataDir, { recursive: true });
+  const fresh = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(tokenPath, fresh, 'utf8');
+  return fresh;
+}
+
+export function verifyExtensionDropToken(dataDir: string, candidate: string | undefined | null): boolean {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const tokenPath = path.join(path.resolve(dataDir), EXT_TOKEN_FILE);
+  if (!fs.existsSync(tokenPath)) return false;
+  try {
+    const expected = fs.readFileSync(tokenPath, 'utf8').trim();
+    const a = Buffer.from(trimmed, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || a.length < 32) return false;
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+

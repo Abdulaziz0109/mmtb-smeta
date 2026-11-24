@@ -19,10 +19,13 @@ import {
 } from './syncFolderClassifier';
 import {
   ensureLocalSyncFolder,
+  getOrCreateExtensionDropToken,
   isAllowedSyncFileName,
   listLocalSyncFolder,
   readLocalSyncFile,
   resolveSafeSyncFilePath,
+  verifyExtensionDropToken,
+  writeLocalSyncFile,
 } from '../../server/syncFolder';
 import { parseMarkazBundleJson } from './smetaDistribution';
 import {
@@ -56,12 +59,17 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
     bogchalar: DEFAULT_BOGCHALAR,
   };
 
-  const files = buildExtensionTextFiles({ ...cfg, buildId: 'abc123def456' });
+  const files = buildExtensionTextFiles({
+    ...cfg,
+    buildId: 'abc123def456',
+    dropToken: 'tok_test_drop_secret_0123456789',
+  });
   const manifest = JSON.parse(files['manifest.json']);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '2.1.0');
+  assert.equal(manifest.version, '2.2.0');
   assert.ok(manifest.permissions.includes('downloads'));
   assert.ok(manifest.permissions.includes('scripting'));
+  assert.ok(manifest.permissions.includes('tabs'));
   assert.deepEqual(manifest.host_permissions, [
     'https://uzasbo.uz/*',
     'http://localhost:3000/*',
@@ -78,24 +86,37 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   assert.doesNotThrow(() => new Function(files['folder.js']));
   assert.doesNotThrow(() => new Function(files['popup.js']));
 
-  // Verify v2.1 2-button popup, D:\ folder picker, and local server auto-update reload hook exist
+  // Verify v2.2 2-button popup, live progress bar + cancel, and local server auto-update reload hook exist
   assert.ok(files['popup.html'].includes('1. Markazni yuklash'));
   assert.ok(files['popup.html'].includes('2. 32 ta MTT ni yuklash'));
-  assert.ok(files['popup.html'].includes('Papkani tanlash (D:\\)'));
+  assert.ok(files['popup.html'].includes('progressFill'));
+  assert.ok(files['popup.html'].includes('progressPct'));
+  assert.ok(files['popup.html'].includes('Bekor qilish'));
   assert.ok(files['folder.js'].includes('showDirectoryPicker'));
   assert.ok(files['fsStore.js'].includes('writeFileToHandle'));
   assert.ok(files['config.js'].includes('abc123def456'));
+  assert.ok(files['config.js'].includes('tok_test_drop_secret_0123456789'));
   assert.ok(files['popup.js'].includes('/api/extension/version'));
   assert.ok(files['popup.js'].includes('chrome.runtime.reload'));
+  assert.ok(files['popup.js'].includes('MMTB_START_JOB'));
+  assert.ok(files['popup.js'].includes('MMTB_CANCEL_JOB'));
+  assert.ok(files['popup.js'].includes('chrome.storage.onChanged'));
 
-  // Verify custom group + all verified Markaz APIs are baked in
+  // Verify custom group + all verified Markaz AND 32-MTT APIs live in background.js (survives tab switches!)
   assert.ok(files['config.js'].includes('400122860182067091100072001'));
-  assert.ok(files['popup.js'].includes('/api/adm/OrganizationSettlementAccount/GetAsSelectList'));
-  assert.ok(files['popup.js'].includes('/api/fin-r/Report/GetReportFormN2'));
-  assert.ok(files['popup.js'].includes('/api/fin-r/Report/PrintReportFormN2'));
-  assert.ok(files['popup.js'].includes('/api/treas/TreasBudget/GetList'));
-  assert.ok(files['popup.js'].includes('/api/treas/TreasBudget/Get/'));
-  assert.ok(files['popup.js'].includes('/api/fin/PaymentRegistry/GetList'));
+  assert.ok(files['background.js'].includes('/api/adm/OrganizationSettlementAccount/GetAsSelectList'));
+  assert.ok(files['background.js'].includes('/api/fin-r/Report/GetReportFormN2'));
+  assert.ok(files['background.js'].includes('/api/fin-r/Report/PrintReportFormN2'));
+  assert.ok(files['background.js'].includes('/api/treas/TreasBudget/GetList'));
+  assert.ok(files['background.js'].includes('/api/treas/TreasBudget/Get/'));
+  assert.ok(files['background.js'].includes('/api/fin/PaymentRegistry/GetList'));
+  assert.ok(files['background.js'].includes('/api/adm/Account/GetAuthInfo'));
+  assert.ok(files['background.js'].includes('/api/idm/Account/SetOrganization'));
+  assert.ok(files['background.js'].includes('/api/fin/PaymentOrder/GetList'));
+  assert.ok(files['background.js'].includes('/api/salary/RequestReceivingCash/GetList'));
+  assert.ok(files['background.js'].includes('/api/salary/RequestReceivingCash/PrintAsExcel'));
+  assert.ok(files['background.js'].includes('/api/extension/drop-file'));
+  assert.ok(files['background.js'].includes('chrome.action.setBadgeText'));
 
   // Verify subfolder sanitizer removes traversal/invalid chars
   assert.equal(sanitizeSyncSubfolderName('../MMTB:Sync\\Test'), 'MMTB_Sync_Test');
@@ -117,7 +138,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   assert.equal(icon48[2], 78); // N
   assert.equal(icon48[3], 71); // G
 
-  // Verify unpacked folder exporter writes deterministic buildId and removes legacy content.js
+  // Verify unpacked folder exporter writes deterministic buildId, persists dropToken, and removes legacy content.js
   const { exportUnpackedExtension } = await import('../../scripts/export-extension');
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mmtb-ext-export-'));
   try {
@@ -126,12 +147,17 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
     fs.writeFileSync(path.join(extDir, 'content.js'), '// legacy badge');
     const r1 = exportUnpackedExtension(tmpRoot);
     const r2 = exportUnpackedExtension(tmpRoot);
-    assert.equal(r1.version, '2.1.0');
+    assert.equal(r1.version, '2.2.0');
     assert.equal(r1.buildId.length, 12);
     assert.equal(r1.buildId, r2.buildId);
     assert.equal(fs.existsSync(path.join(extDir, 'content.js')), false);
     assert.equal(fs.existsSync(path.join(extDir, 'version.json')), true);
     assert.equal(fs.existsSync(path.join(extDir, 'icons', 'icon48.png')), true);
+    assert.equal(fs.existsSync(path.join(tmpRoot, '.data', 'ext-drop-token.txt')), true);
+    const exportedConfig = fs.readFileSync(path.join(extDir, 'config.js'), 'utf8');
+    const persistedToken = fs.readFileSync(path.join(tmpRoot, '.data', 'ext-drop-token.txt'), 'utf8').trim();
+    assert.ok(persistedToken.length >= 32);
+    assert.ok(exportedConfig.includes(persistedToken));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -210,6 +236,30 @@ test('server/syncFolder enforces path traversal protection, allowed extensions, 
 
     const readBad = readLocalSyncFile(sub, '../etc/passwd');
     assert.equal(readBad.ok, false);
+
+    // Direct atomic write via extension drop endpoint helper
+    const payload = Buffer.from(JSON.stringify({ type: 'uzasbo_32_mtt_bundle', kindergartens: [] }), 'utf8');
+    const writeOk = writeLocalSyncFile(sub, 'uzasbo_32_mtt_2026_11.json', payload);
+    assert.equal(writeOk.ok, true);
+    if (writeOk.ok) {
+      assert.equal(writeOk.bytes, payload.byteLength);
+      assert.equal(fs.existsSync(path.join(sub, 'uzasbo_32_mtt_2026_11.json')), true);
+    }
+
+    const writeTraversal = writeLocalSyncFile(sub, '../evil.json', payload);
+    assert.equal(writeTraversal.ok, false);
+    const writeBadExt = writeLocalSyncFile(sub, 'malware.exe', payload);
+    assert.equal(writeBadExt.ok, false);
+
+    // Extension drop token creation and constant-time verification
+    const dataDir = path.join(tmpDir, '.data');
+    const tokenA = getOrCreateExtensionDropToken(dataDir);
+    const tokenB = getOrCreateExtensionDropToken(dataDir);
+    assert.equal(tokenA, tokenB);
+    assert.ok(tokenA.length >= 32);
+    assert.equal(verifyExtensionDropToken(dataDir, tokenA), true);
+    assert.equal(verifyExtensionDropToken(dataDir, 'wrong-token'), false);
+    assert.equal(verifyExtensionDropToken(dataDir, ''), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
