@@ -89,30 +89,62 @@ function Assert-Tool {
 
 function Run-HiddenCmd {
   param([string]$FileName, [string]$Arguments)
+  $cmdLog = Join-Path $DataDir "last-cmd.log"
+  $fullCmd = if ([string]::IsNullOrWhiteSpace($Arguments)) { $FileName } else { "$FileName $Arguments" }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $FileName
-  $psi.Arguments = $Arguments
+  $psi.FileName = "cmd.exe"
+  $psi.Arguments = "/d /s /c `"$fullCmd > `"$cmdLog`" 2>&1`""
   $psi.WorkingDirectory = $ProjectRoot
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $p = [System.Diagnostics.Process]::Start($psi)
   $p.WaitForExit()
-  return $p.ExitCode
+  $exitCode = $p.ExitCode
+  if ($exitCode -ne 0 -and (Test-Path $cmdLog)) {
+    try {
+      $tail = (Get-Content $cmdLog -Tail 8 -ErrorAction SilentlyContinue) -join " | "
+      if (-not [string]::IsNullOrWhiteSpace($tail)) {
+        Write-Log "Buyruq xatosi ($FileName, kod $exitCode): $tail" "ERROR"
+      }
+    } catch {}
+  }
+  return $exitCode
+}
+
+$BuiltCommitFile = Join-Path $DataDir "last-built-commit.txt"
+
+function Get-LastBuiltCommit {
+  if (Test-Path $BuiltCommitFile) {
+    try { return (Get-Content $BuiltCommitFile -Raw -ErrorAction SilentlyContinue).Trim() } catch {}
+  }
+  return ""
+}
+
+function Save-LastBuiltCommit {
+  param([string]$CommitHash)
+  if (-not [string]::IsNullOrWhiteSpace($CommitHash)) {
+    try { Set-Content -Path $BuiltCommitFile -Value $CommitHash -Encoding ASCII -ErrorAction SilentlyContinue } catch {}
+  }
 }
 
 function Sync-UnpackedExtension {
   try {
-    $tsxCmd = Join-Path $ProjectRoot "node_modules\.bin\tsx.cmd"
-    if (Test-Path $tsxCmd) {
-      $code = Run-HiddenCmd $tsxCmd "scripts\export-extension.ts"
+    $tsxCli = Join-Path $ProjectRoot "node_modules\tsx\dist\cli.mjs"
+    if (Test-Path $tsxCli) {
+      $code = Run-HiddenCmd "node" "`"$tsxCli`" scripts\export-extension.ts"
     } else {
-      $code = Run-HiddenCmd "npx.cmd" "tsx scripts\export-extension.ts"
+      $code = Run-HiddenCmd "npx" "--yes tsx scripts\export-extension.ts"
     }
     if ($code -eq 0) {
       Write-Log "Chrome/Edge kengaytmasi yangilandi: $ProjectRoot\MMTB_UzASBO_Extension" "OK"
+      return $true
+    } else {
+      Write-Log "Kengaytma eksporti xato bilan tugadi (kod: $code)." "ERROR"
+      return $false
     }
   } catch {
     Write-Log "Kengaytma eksportida ogohlantirish: $($_.Exception.Message)" "WARN"
+    return $false
   }
 }
 
@@ -123,12 +155,12 @@ function Start-MmtbServer {
   if (-not $env:PORT) { $env:PORT = "3000" }
   $env:NODE_ENV = "production"
 
-  $tsxCmd = Join-Path $ProjectRoot "node_modules\.bin\tsx.cmd"
-  if (Test-Path $tsxCmd) {
-    $file = $tsxCmd
-    $args = "server.ts"
+  $tsxCli = Join-Path $ProjectRoot "node_modules\tsx\dist\cli.mjs"
+  if (Test-Path $tsxCli) {
+    $file = "node.exe"
+    $args = "`"$tsxCli`" server.ts"
   } else {
-    $file = "node"
+    $file = "node.exe"
     $args = "server.ts"
   }
 
@@ -166,24 +198,35 @@ function Check-And-UpdateFromGitHub {
 
     $localHash = (& git rev-parse HEAD 2>$null).Trim()
     $remoteHash = (& git rev-parse "origin/$Branch" 2>$null).Trim()
-    if ([string]::IsNullOrWhiteSpace($remoteHash) -or $localHash -eq $remoteHash) {
+    $lastBuilt = Get-LastBuiltCommit
+
+    if ([string]::IsNullOrWhiteSpace($remoteHash)) { return }
+    $hasRemoteUpdate = ($localHash -ne $remoteHash)
+    $needsRebuild = (-not [string]::IsNullOrWhiteSpace($lastBuilt) -and $lastBuilt -ne $localHash)
+
+    if (-not $hasRemoteUpdate -and -not $needsRebuild) {
       return
     }
 
-    Write-Log "GitHub'da yangi versiya aniqlandi ($($localHash.Substring(0,7)) -> $($remoteHash.Substring(0,7))). Yangilanmoqda..." "WARN"
+    $needsInstall = $false
+    if ($hasRemoteUpdate) {
+      Write-Log "GitHub'da yangi versiya aniqlandi ($($localHash.Substring(0,7)) -> $($remoteHash.Substring(0,7))). Yangilanmoqda..." "WARN"
+      $changedFiles = (& git diff --name-only "$localHash..$remoteHash" 2>$null) -join "`n"
+      $needsInstall = $changedFiles -match "(^|`n)package(-lock)?\.json(`n|$)"
 
-    $changedFiles = (& git diff --name-only "$localHash..$remoteHash" 2>$null) -join "`n"
-    $needsInstall = $changedFiles -match "(^|`n)package(-lock)?\.json(`n|$)"
-
-    $pullCode = Run-HiddenCmd "git" "pull --ff-only origin $Branch"
-    if ($pullCode -ne 0) {
-      Write-Log "git pull --ff-only bajarilmadi (mahalliy o'zgarishlar bo'lishi mumkin). Eski server ishlashda davom etadi." "ERROR"
-      return
+      $pullCode = Run-HiddenCmd "git" "pull --ff-only origin $Branch"
+      if ($pullCode -ne 0) {
+        Write-Log "git pull --ff-only bajarilmadi (mahalliy o'zgarishlar bo'lishi mumkin). Eski server ishlashda davom etadi." "ERROR"
+        return
+      }
+      $localHash = (& git rev-parse HEAD 2>$null).Trim()
+    } else {
+      Write-Log "Oldingi yig'ish yakunlanmagan edi ($($localHash.Substring(0,7))). Qayta yig'ilmoqda..." "WARN"
     }
 
     if ($needsInstall) {
       Write-Log "package.json o'zgargan. npm install bajarilmoqda..." "INFO"
-      $instCode = Run-HiddenCmd "npm.cmd" "install"
+      $instCode = Run-HiddenCmd "npm" "install"
       if ($instCode -ne 0) {
         Write-Log "npm install xatolik berdi. Restart bekor qilindi." "ERROR"
         return
@@ -191,13 +234,16 @@ function Check-And-UpdateFromGitHub {
     }
 
     Write-Log "Yangi versiya yig'ilmoqda (npm run build)..." "INFO"
-    $buildCode = Run-HiddenCmd "npm.cmd" "run build"
+    $buildCode = Run-HiddenCmd "npm" "run build"
     if ($buildCode -ne 0) {
       Write-Log "npm run build xatolik berdi. Eski server ishlashda davom etadi." "ERROR"
       return
     }
 
-    Sync-UnpackedExtension
+    $extOk = Sync-UnpackedExtension
+    if ($extOk) {
+      Save-LastBuiltCommit $localHash
+    }
 
     Write-Log "Yangilash muvaffaqiyatli tugadi! Server qayta ishga tushirilmoqda..." "OK"
     Stop-MmtbServer
@@ -242,21 +288,28 @@ Write-Log "============================================================" "INFO"
 
 if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
   Write-Log "node_modules topilmadi. npm install bajarilmoqda..." "WARN"
-  if ((Run-HiddenCmd "npm.cmd" "install") -ne 0) {
+  if ((Run-HiddenCmd "npm" "install") -ne 0) {
     Write-Log "npm install xatolik bilan tugadi." "ERROR"
     exit 1
   }
 }
 
-if (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html"))) {
-  Write-Log "dist/ topilmadi. Ilova yig'ilmoqda (npm run build)..." "WARN"
-  if ((Run-HiddenCmd "npm.cmd" "run build") -ne 0) {
+$startupHead = if ($HasGit) { (& git rev-parse HEAD 2>$null).Trim() } else { "" }
+$startupLastBuilt = Get-LastBuiltCommit
+$needsInitialBuild = (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html"))) -or (-not [string]::IsNullOrWhiteSpace($startupHead) -and $startupHead -ne $startupLastBuilt)
+
+if ($needsInitialBuild) {
+  Write-Log "Ilova yig'ilmoqda (npm run build)..." "INFO"
+  if ((Run-HiddenCmd "npm" "run build") -ne 0) {
     Write-Log "npm run build xatolik bilan tugadi." "ERROR"
     exit 1
   }
 }
 
-Sync-UnpackedExtension
+$startupExtOk = Sync-UnpackedExtension
+if ($startupExtOk -and -not [string]::IsNullOrWhiteSpace($startupHead)) {
+  Save-LastBuiltCommit $startupHead
+}
 
 try {
   Start-MmtbServer
