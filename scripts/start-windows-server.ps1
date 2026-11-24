@@ -1,30 +1,63 @@
 <#
 .SYNOPSIS
   MMTB Smeta - Windows Server & GitHub Auto-Update Script.
-  Runs the app on port 3000 in production mode, exports the unpacked Chrome/Edge extension,
-  and polls GitHub every 60 seconds for automatic pull + build + extension sync + restart.
-  Pure 7-bit ASCII file so Windows PowerShell 5.1 (CP1251/CP1252) parses it cleanly without BOM issues.
+  Supports visible console mode (START_SERVER.bat) and completely hidden background mode
+  (START_HIDDEN.vbs / INSTALL_AUTOSTART.bat).
+  Pure 7-bit ASCII file so Windows PowerShell 5.1 (any locale) parses it cleanly.
 #>
 
 param(
   [int]$CheckIntervalSeconds = 60,
-  [string]$Branch = ""
+  [string]$Branch = "",
+  [switch]$Silent
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $ProjectRoot
 
+$DataDir = Join-Path $ProjectRoot ".data"
+if (-not (Test-Path $DataDir)) {
+  New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+}
+$LogFile = Join-Path $DataDir "server-runner.log"
+$PidFile = Join-Path $DataDir "server-pids.json"
+
 function Write-Log {
   param([string]$Message, [string]$Level = "INFO")
   $ts = Get-Date -Format "dd.MM.yyyy HH:mm:ss"
-  $color = switch ($Level) {
-    "OK"    { "Green" }
-    "WARN"  { "Yellow" }
-    "ERROR" { "Red" }
-    default { "Cyan" }
+  $line = "[$ts] [$Level] $Message"
+  try {
+    if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 1048576)) {
+      Clear-Content $LogFile -ErrorAction SilentlyContinue
+    }
+    Add-Content -Path $LogFile -Value $line -Encoding ASCII -ErrorAction SilentlyContinue
+  } catch {}
+  if (-not $Silent) {
+    $color = switch ($Level) {
+      "OK"    { "Green" }
+      "WARN"  { "Yellow" }
+      "ERROR" { "Red" }
+      default { "Cyan" }
+    }
+    Write-Host $line -ForegroundColor $color
   }
-  Write-Host "[$ts] [$Level] $Message" -ForegroundColor $color
+}
+
+# Single-instance guard so reboot or double-click never starts two runners on port 3000
+$createdNew = $false
+$script:Mutex = New-Object System.Threading.Mutex($true, "Local\MMTB_Smeta_Server_Runner_v1", [ref]$createdNew)
+if (-not $createdNew) {
+  Write-Log "MMTB Smeta server allaqachon fonda ishlab turibdi (ikkinchi nusxa yopildi)." "WARN"
+  exit 0
+}
+
+function Save-PidFile {
+  param([int]$NodePid = 0)
+  try {
+    $json = "{`"runnerPid`":$PID,`"nodePid`":$NodePid,`"updatedAt`":`"$(Get-Date -Format 'o')`"}"
+    Set-Content -Path $PidFile -Value $json -Encoding ASCII -ErrorAction SilentlyContinue
+  } catch {}
 }
 
 function Load-DotEnv {
@@ -54,15 +87,28 @@ function Assert-Tool {
   }
 }
 
+function Run-HiddenCmd {
+  param([string]$FileName, [string]$Arguments)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FileName
+  $psi.Arguments = $Arguments
+  $psi.WorkingDirectory = $ProjectRoot
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $p.WaitForExit()
+  return $p.ExitCode
+}
+
 function Sync-UnpackedExtension {
   try {
     $tsxCmd = Join-Path $ProjectRoot "node_modules\.bin\tsx.cmd"
     if (Test-Path $tsxCmd) {
-      & $tsxCmd "scripts\export-extension.ts"
+      $code = Run-HiddenCmd $tsxCmd "scripts\export-extension.ts"
     } else {
-      & npx.cmd tsx "scripts\export-extension.ts"
+      $code = Run-HiddenCmd "npx.cmd" "tsx scripts\export-extension.ts"
     }
-    if ($LASTEXITCODE -eq 0) {
+    if ($code -eq 0) {
       Write-Log "Chrome/Edge kengaytmasi yangilandi: $ProjectRoot\MMTB_UzASBO_Extension" "OK"
     }
   } catch {
@@ -91,7 +137,9 @@ function Start-MmtbServer {
   $psi.Arguments = $args
   $psi.WorkingDirectory = $ProjectRoot
   $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
   $script:ServerProc = [System.Diagnostics.Process]::Start($psi)
+  Save-PidFile -NodePid $script:ServerProc.Id
   Write-Log "Server ishga tushdi (PID: $($script:ServerProc.Id)) - http://localhost:$($env:PORT)" "OK"
 }
 
@@ -100,20 +148,21 @@ function Stop-MmtbServer {
     $procId = $script:ServerProc.Id
     Write-Log "Server to'xtatilmoqda (PID: $procId)..." "WARN"
     try {
-      & taskkill /PID $procId /T /F 2>$null | Out-Null
+      Run-HiddenCmd "taskkill.exe" "/PID $procId /T /F" | Out-Null
       $script:ServerProc.WaitForExit(5000) | Out-Null
     } catch {
       try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch {}
     }
   }
   $script:ServerProc = $null
+  Save-PidFile -NodePid 0
 }
 
 function Check-And-UpdateFromGitHub {
   if (-not $HasGit) { return }
   try {
-    & git fetch origin $Branch --quiet 2>$null
-    if ($LASTEXITCODE -ne 0) { return }
+    $fetchCode = Run-HiddenCmd "git" "fetch origin $Branch --quiet"
+    if ($fetchCode -ne 0) { return }
 
     $localHash = (& git rev-parse HEAD 2>$null).Trim()
     $remoteHash = (& git rev-parse "origin/$Branch" 2>$null).Trim()
@@ -126,24 +175,24 @@ function Check-And-UpdateFromGitHub {
     $changedFiles = (& git diff --name-only "$localHash..$remoteHash" 2>$null) -join "`n"
     $needsInstall = $changedFiles -match "(^|`n)package(-lock)?\.json(`n|$)"
 
-    & git pull --ff-only origin $Branch
-    if ($LASTEXITCODE -ne 0) {
+    $pullCode = Run-HiddenCmd "git" "pull --ff-only origin $Branch"
+    if ($pullCode -ne 0) {
       Write-Log "git pull --ff-only bajarilmadi (mahalliy o'zgarishlar bo'lishi mumkin). Eski server ishlashda davom etadi." "ERROR"
       return
     }
 
     if ($needsInstall) {
       Write-Log "package.json o'zgargan. npm install bajarilmoqda..." "INFO"
-      & npm.cmd install
-      if ($LASTEXITCODE -ne 0) {
+      $instCode = Run-HiddenCmd "npm.cmd" "install"
+      if ($instCode -ne 0) {
         Write-Log "npm install xatolik berdi. Restart bekor qilindi." "ERROR"
         return
       }
     }
 
     Write-Log "Yangi versiya yig'ilmoqda (npm run build)..." "INFO"
-    & npm.cmd run build
-    if ($LASTEXITCODE -ne 0) {
+    $buildCode = Run-HiddenCmd "npm.cmd" "run build"
+    if ($buildCode -ne 0) {
       Write-Log "npm run build xatolik berdi. Eski server ishlashda davom etadi." "ERROR"
       return
     }
@@ -186,13 +235,14 @@ if ($HasGit) {
 } else {
   Write-Log "Git ombori topilmadi - server oddiy rejimda ishlaydi (avto-yangilashsiz)." "WARN"
 }
-Write-Log "To'xtatish uchun Ctrl+C bosing." "INFO"
+if (-not $Silent) {
+  Write-Log "To'xtatish uchun Ctrl+C bosing." "INFO"
+}
 Write-Log "============================================================" "INFO"
 
 if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
   Write-Log "node_modules topilmadi. npm install bajarilmoqda..." "WARN"
-  & npm.cmd install
-  if ($LASTEXITCODE -ne 0) {
+  if ((Run-HiddenCmd "npm.cmd" "install") -ne 0) {
     Write-Log "npm install xatolik bilan tugadi." "ERROR"
     exit 1
   }
@@ -200,8 +250,7 @@ if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
 
 if (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html"))) {
   Write-Log "dist/ topilmadi. Ilova yig'ilmoqda (npm run build)..." "WARN"
-  & npm.cmd run build
-  if ($LASTEXITCODE -ne 0) {
+  if ((Run-HiddenCmd "npm.cmd" "run build") -ne 0) {
     Write-Log "npm run build xatolik bilan tugadi." "ERROR"
     exit 1
   }
@@ -230,4 +279,8 @@ try {
 } finally {
   Stop-MmtbServer
   Write-Log "MMTB Smeta serveri to'xtatildi." "INFO"
+  if ($null -ne $script:Mutex) {
+    try { $script:Mutex.ReleaseMutex() } catch {}
+    try { $script:Mutex.Dispose() } catch {}
+  }
 }

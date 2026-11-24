@@ -72,10 +72,13 @@ U quyidagilarni avtomatik bajaradi:
 3. **Load unpacked** tugmasini bosib **`D:\MMTB_Smeta\MMTB_UzASBO_Extension`** papkasini tanlang (faqat 1 marta!).
 4. Keyinchalik GitHub’ga yangilanish yuborganingizda `START_SERVER.bat` o‘sha papkani yangilaydi, siz tepada **M** belgisini bosganingizda esa kengaytma yangi versiyani sezib **o‘zi avtomatik qayta yuklanadi** (`D:\` papka ruxsati ham saqlanib qoladi).
 
-### Kompyuter yonganda avtomatik ishga tushirish (ixtiyoriy)
-1. `Win + R` bosing → `shell:startup` yozib `Enter` bosing.
-2. `START_SERVER.bat` faylining yorlig‘ini (Shortcut) ochilgan **Startup** papkasiga tashlang.
-3. Endi server kompyuter har safar yonganda MMTB Smeta avtomatik ishga tushadi.
+### Qora oynasiz yashirin fonda + kompyuter yonganda avtomatik ishga tushirish (Tavsiya etiladi!)
+1. Loyiha papkasidagi **`INSTALL_AUTOSTART.bat`** faylini **bir marta** ikki marta bosing.
+2. U avtomatik ravishda:
+   - Windows Startup papkasiga `START_HIDDEN.vbs` yorlig‘ini qo‘shadi (kompyuter o‘chib-yonganda hech qanday qora oynasiz o‘zi ishga tushadi),
+   - server va GitHub avto-yangilanishini darhol yashirin fonda yoqadi.
+3. Shundan keyin oynani yopib yuboraverasiz — **`http://localhost:3000`** doim ishlab turadi, loglar esa `.data\server-runner.log` fayliga yoziladi.
+4. Agar biror sabab bilan yashirin serverni to‘xtatmoqchi bo‘lsangiz, **`STOP_SERVER.bat`** ni ikki marta bosing.
 
 ---
 
