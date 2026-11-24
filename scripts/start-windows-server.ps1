@@ -9,8 +9,13 @@
 param(
   [int]$CheckIntervalSeconds = 60,
   [string]$Branch = "",
-  [switch]$Silent
+  [switch]$Silent,
+  [int]$StartupDelaySeconds = 0
 )
+
+if ($StartupDelaySeconds -gt 0) {
+  Start-Sleep -Seconds $StartupDelaySeconds
+}
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -57,6 +62,49 @@ function Save-PidFile {
   try {
     $json = "{`"runnerPid`":$PID,`"nodePid`":$NodePid,`"updatedAt`":`"$(Get-Date -Format 'o')`"}"
     Set-Content -Path $PidFile -Value $json -Encoding ASCII -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+function Get-ExtensionVersionLabel {
+  $vFile = Join-Path $ProjectRoot "MMTB_UzASBO_Extension\version.json"
+  if (Test-Path $vFile) {
+    try {
+      $obj = Get-Content $vFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+      if ($obj -and $obj.version) { return "v$($obj.version)" }
+    } catch {}
+  }
+  return ""
+}
+
+function Show-WindowsNotice {
+  param(
+    [string]$Title,
+    [string]$Message,
+    [ValidateSet("Info", "Warning", "Error")]
+    [string]$Icon = "Info"
+  )
+  try {
+    $safeTitle = ($Title -replace "'", "''")
+    $safeMsg = ($Message -replace "'", "''")
+    $sysIcon = if ($Icon -eq "Error") { "Error" } elseif ($Icon -eq "Warning") { "Warning" } else { "Information" }
+    $psCmd = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; " +
+      "`$n = New-Object System.Windows.Forms.NotifyIcon; " +
+      "`$n.Icon = [System.Drawing.SystemIcons]::$sysIcon; " +
+      "`$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::$Icon; " +
+      "`$n.BalloonTipTitle = '$safeTitle'; " +
+      "`$n.BalloonTipText = '$safeMsg'; " +
+      "`$n.Visible = `$true; " +
+      "`$n.ShowBalloonTip(8000); " +
+      "Start-Sleep -Seconds 9; " +
+      "`$n.Visible = `$false; " +
+      "`$n.Dispose()"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($psCmd))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
   } catch {}
 }
 
@@ -209,14 +257,17 @@ function Check-And-UpdateFromGitHub {
     }
 
     $needsInstall = $false
+    $scriptChanged = $false
     if ($hasRemoteUpdate) {
       Write-Log "GitHub'da yangi versiya aniqlandi ($($localHash.Substring(0,7)) -> $($remoteHash.Substring(0,7))). Yangilanmoqda..." "WARN"
       $changedFiles = (& git diff --name-only "$localHash..$remoteHash" 2>$null) -join "`n"
       $needsInstall = $changedFiles -match "(^|`n)package(-lock)?\.json(`n|$)"
+      $scriptChanged = $changedFiles -match "(^|`n)scripts/start-windows-server\.ps1(`n|$)"
 
       $pullCode = Run-HiddenCmd "git" "pull --ff-only origin $Branch"
       if ($pullCode -ne 0) {
         Write-Log "git pull --ff-only bajarilmadi (mahalliy o'zgarishlar bo'lishi mumkin). Eski server ishlashda davom etadi." "ERROR"
+        Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "Git pull xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
         return
       }
       $localHash = (& git rev-parse HEAD 2>$null).Trim()
@@ -229,6 +280,7 @@ function Check-And-UpdateFromGitHub {
       $instCode = Run-HiddenCmd "npm" "install"
       if ($instCode -ne 0) {
         Write-Log "npm install xatolik berdi. Restart bekor qilindi." "ERROR"
+        Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm install xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
         return
       }
     }
@@ -237,6 +289,7 @@ function Check-And-UpdateFromGitHub {
     $buildCode = Run-HiddenCmd "npm" "run build"
     if ($buildCode -ne 0) {
       Write-Log "npm run build xatolik berdi. Eski server ishlashda davom etadi." "ERROR"
+      Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm run build xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
       return
     }
 
@@ -245,10 +298,37 @@ function Check-And-UpdateFromGitHub {
       Save-LastBuiltCommit $localHash
     }
 
+    $shortHash = if ($localHash.Length -ge 7) { $localHash.Substring(0, 7) } else { $localHash }
+    $extVer = Get-ExtensionVersionLabel
+    $extNote = if ($extVer) { ", kengaytma $extVer" } else { "" }
+
     Write-Log "Yangilash muvaffaqiyatli tugadi! Server qayta ishga tushirilmoqda..." "OK"
     Stop-MmtbServer
     Start-Sleep -Seconds 1
+
+    if ($scriptChanged) {
+      Write-Log "Runner skripti ham yangilandi - yangi nusxa ishga tushirilmoqda..." "INFO"
+      Show-WindowsNotice -Title "MMTB Smeta yangilandi!" -Message "Yangi versiya ($shortHash$extNote) yuklandi va tizim qayta ishga tushdi." -Icon "Info"
+      if ($null -ne $script:Mutex) {
+        try { $script:Mutex.ReleaseMutex() } catch {}
+        try { $script:Mutex.Dispose() } catch {}
+        $script:Mutex = $null
+      }
+      $relaunchArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -CheckIntervalSeconds $CheckIntervalSeconds -StartupDelaySeconds 2"
+      if ($Silent) { $relaunchArgs += " -Silent" }
+      if (-not [string]::IsNullOrWhiteSpace($Branch)) { $relaunchArgs += " -Branch `"$Branch`"" }
+      $rpsi = New-Object System.Diagnostics.ProcessStartInfo
+      $rpsi.FileName = "powershell.exe"
+      $rpsi.Arguments = $relaunchArgs
+      $rpsi.WorkingDirectory = $ProjectRoot
+      $rpsi.UseShellExecute = $false
+      $rpsi.CreateNoWindow = $true
+      [System.Diagnostics.Process]::Start($rpsi) | Out-Null
+      exit 0
+    }
+
     Start-MmtbServer
+    Show-WindowsNotice -Title "MMTB Smeta yangilandi!" -Message "Yangi versiya ($shortHash$extNote) muvaffaqiyatli o'rnatildi va server qayta ishga tushdi." -Icon "Info"
   } catch {
     Write-Log "GitHub tekshiruvida xatolik: $($_.Exception.Message)" "WARN"
   }
@@ -313,6 +393,12 @@ if ($startupExtOk -and -not [string]::IsNullOrWhiteSpace($startupHead)) {
 
 try {
   Start-MmtbServer
+  if ($needsInitialBuild) {
+    $shortStart = if ($startupHead.Length -ge 7) { $startupHead.Substring(0, 7) } else { "lokal" }
+    $startExtVer = Get-ExtensionVersionLabel
+    $startExtNote = if ($startExtVer) { ", kengaytma $startExtVer" } else { "" }
+    Show-WindowsNotice -Title "MMTB Smeta yangilandi!" -Message "Yangi versiya ($shortStart$startExtNote) tayyor va server fonda ishga tushdi." -Icon "Info"
+  }
   $lastCheck = Get-Date
 
   while ($true) {
