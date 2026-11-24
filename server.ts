@@ -1,21 +1,21 @@
 import 'dotenv/config';
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AuthTokenPayload, MmtbAuthAndDataService } from './server/authCore';
+import { type AuthTokenPayload, MmtbAuthAndDataService } from './server/authCore.ts';
 import {
   ensureLocalSyncFolder,
   getDefaultLocalSyncDir,
   listLocalSyncFolder,
   normalizeConfiguredSyncDir,
   readLocalSyncFile,
-} from './server/syncFolder';
+} from './server/syncFolder.ts';
 
 interface AuthedRequest extends Request {
   auth?: AuthTokenPayload;
 }
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const STORE_PATH = path.resolve(process.cwd(), '.data', 'mmtb-server-state.json');
 
 const authService = new MmtbAuthAndDataService({

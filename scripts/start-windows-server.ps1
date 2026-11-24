@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  MMTB Smeta — Windows Server & GitHub Avto-Yangilash skripti.
-  Kompyuterda ilovani 3000-portda production rejimida ishlatadi va har 60 soniyada
-  GitHub omborini tekshirib, yangi o'zgarishlar bo'lsa avtomatik pull + build + restart qiladi.
-  Muhim: .data/ (baza/arxiv) va .env fayllari .gitignore ichida bo'lgani uchun hech qachon o'chmaydi.
+  MMTB Smeta - Windows Server & GitHub Auto-Update Script.
+  Runs the app on port 3000 in production mode, exports the unpacked Chrome/Edge extension,
+  and polls GitHub every 60 seconds for automatic pull + build + extension sync + restart.
+  Pure 7-bit ASCII file so Windows PowerShell 5.1 (CP1251/CP1252) parses it cleanly without BOM issues.
 #>
 
 param(
@@ -54,54 +54,6 @@ function Assert-Tool {
   }
 }
 
-Assert-Tool "node" "Node.js (v20+) ni https://nodejs.org saytidan o'rnating."
-Assert-Tool "npm"  "Node.js bilan birga npm o'rnatilishi kerak."
-
-$HasGit = [bool](Get-Command "git" -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $ProjectRoot ".git"))
-if ($HasGit -and [string]::IsNullOrWhiteSpace($Branch)) {
-  try {
-    $Branch = (& git rev-parse --abbrev-ref HEAD 2>$null).Trim()
-  } catch {
-    $Branch = "main"
-  }
-  if ([string]::IsNullOrWhiteSpace($Branch) -or $Branch -eq "HEAD") {
-    $Branch = "main"
-  }
-}
-
-Load-DotEnv
-if (-not $env:PORT) { $env:PORT = "3000" }
-$env:NODE_ENV = "production"
-
-Write-Log "============================================================" "INFO"
-Write-Log "MMTB Smeta Server ishga tushirilmoqda: $ProjectRoot" "INFO"
-Write-Log "Manzil: http://localhost:$($env:PORT)" "OK"
-if ($HasGit) {
-  Write-Log "GitHub avto-yangilash FAOL (branch: $Branch, har $CheckIntervalSeconds soniyada)." "OK"
-} else {
-  Write-Log "Git ombori topilmadi — server oddiy rejimda ishlaydi (avto-yangilashsiz)." "WARN"
-}
-Write-Log "To'xtatish uchun Ctrl+C bosing." "INFO"
-Write-Log "============================================================" "INFO"
-
-if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
-  Write-Log "node_modules topilmadi. npm install bajarilmoqda..." "WARN"
-  & npm.cmd install
-  if ($LASTEXITCODE -ne 0) {
-    Write-Log "npm install xatolik bilan tugadi." "ERROR"
-    exit 1
-  }
-}
-
-if (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html"))) {
-  Write-Log "dist/ topilmadi. Ilova yig'ilmoqda (npm run build)..." "WARN"
-  & npm.cmd run build
-  if ($LASTEXITCODE -ne 0) {
-    Write-Log "npm run build xatolik bilan tugadi." "ERROR"
-    exit 1
-  }
-}
-
 function Sync-UnpackedExtension {
   try {
     $tsxCmd = Join-Path $ProjectRoot "node_modules\.bin\tsx.cmd"
@@ -118,8 +70,6 @@ function Sync-UnpackedExtension {
   }
 }
 
-Sync-UnpackedExtension
-
 $script:ServerProc = $null
 
 function Start-MmtbServer {
@@ -132,8 +82,8 @@ function Start-MmtbServer {
     $file = $tsxCmd
     $args = "server.ts"
   } else {
-    $file = "npx.cmd"
-    $args = "tsx server.ts"
+    $file = "node"
+    $args = "server.ts"
   }
 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -142,7 +92,7 @@ function Start-MmtbServer {
   $psi.WorkingDirectory = $ProjectRoot
   $psi.UseShellExecute = $false
   $script:ServerProc = [System.Diagnostics.Process]::Start($psi)
-  Write-Log "Server ishga tushdi (PID: $($script:ServerProc.Id)) — http://localhost:$($env:PORT)" "OK"
+  Write-Log "Server ishga tushdi (PID: $($script:ServerProc.Id)) - http://localhost:$($env:PORT)" "OK"
 }
 
 function Stop-MmtbServer {
@@ -208,6 +158,56 @@ function Check-And-UpdateFromGitHub {
     Write-Log "GitHub tekshiruvida xatolik: $($_.Exception.Message)" "WARN"
   }
 }
+
+Assert-Tool "node" "Node.js (v20+) ni https://nodejs.org saytidan o'rnating."
+Assert-Tool "npm"  "Node.js bilan birga npm o'rnatilishi kerak."
+
+$HasGit = [bool](Get-Command "git" -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $ProjectRoot ".git"))
+if ($HasGit -and [string]::IsNullOrWhiteSpace($Branch)) {
+  try {
+    $Branch = (& git rev-parse --abbrev-ref HEAD 2>$null).Trim()
+  } catch {
+    $Branch = "main"
+  }
+  if ([string]::IsNullOrWhiteSpace($Branch) -or $Branch -eq "HEAD") {
+    $Branch = "main"
+  }
+}
+
+Load-DotEnv
+if (-not $env:PORT) { $env:PORT = "3000" }
+$env:NODE_ENV = "production"
+
+Write-Log "============================================================" "INFO"
+Write-Log "MMTB Smeta Server ishga tushirilmoqda: $ProjectRoot" "INFO"
+Write-Log "Manzil: http://localhost:$($env:PORT)" "OK"
+if ($HasGit) {
+  Write-Log "GitHub avto-yangilash FAOL (branch: $Branch, har $CheckIntervalSeconds soniyada)." "OK"
+} else {
+  Write-Log "Git ombori topilmadi - server oddiy rejimda ishlaydi (avto-yangilashsiz)." "WARN"
+}
+Write-Log "To'xtatish uchun Ctrl+C bosing." "INFO"
+Write-Log "============================================================" "INFO"
+
+if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
+  Write-Log "node_modules topilmadi. npm install bajarilmoqda..." "WARN"
+  & npm.cmd install
+  if ($LASTEXITCODE -ne 0) {
+    Write-Log "npm install xatolik bilan tugadi." "ERROR"
+    exit 1
+  }
+}
+
+if (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html"))) {
+  Write-Log "dist/ topilmadi. Ilova yig'ilmoqda (npm run build)..." "WARN"
+  & npm.cmd run build
+  if ($LASTEXITCODE -ne 0) {
+    Write-Log "npm run build xatolik bilan tugadi." "ERROR"
+    exit 1
+  }
+}
+
+Sync-UnpackedExtension
 
 try {
   Start-MmtbServer
