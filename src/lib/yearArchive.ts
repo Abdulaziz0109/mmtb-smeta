@@ -11,6 +11,7 @@ import {
   SmetaWorkbookInfo,
 } from './smetaEngine';
 import { FullYearForecast } from './forecastEngine';
+import type { BudgetChangeDoc } from './smetaDistribution';
 
 export interface FiscalYearRecord {
   year: number;
@@ -19,6 +20,7 @@ export interface FiscalYearRecord {
   savedAt: string;
   smetaInfo: SmetaWorkbookInfo;
   pendingChanges: SmetaChangeEntry[];
+  budgetDocs?: BudgetChangeDoc[];
   note?: string;
 }
 
@@ -67,6 +69,7 @@ export function loadYearArchive(defaultYear = 2026): YearArchiveStore {
               savedAt: v.savedAt || new Date().toISOString(),
               smetaInfo: v.smetaInfo,
               pendingChanges: Array.isArray(v.pendingChanges) ? v.pendingChanges : [],
+              ...(Array.isArray(v.budgetDocs) ? { budgetDocs: v.budgetDocs } : {}),
               note: v.note,
             };
           }
@@ -151,6 +154,7 @@ export function parseArchiveBackup(jsonText: string): FullArchiveBackupPayload |
           savedAt: v.savedAt || new Date().toISOString(),
           smetaInfo: v.smetaInfo,
           pendingChanges: Array.isArray(v.pendingChanges) ? v.pendingChanges : [],
+          ...(Array.isArray(v.budgetDocs) ? { budgetDocs: v.budgetDocs } : {}),
           note: v.note,
         };
       }

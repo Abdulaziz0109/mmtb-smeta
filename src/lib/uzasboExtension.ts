@@ -6,7 +6,7 @@ import {
 } from './smetaDistribution';
 
 export const DEFAULT_SYNC_FOLDER_NAME = 'MMTB_UzASBO_Sync';
-export const EXTENSION_VERSION = '2.2.0';
+export const EXTENSION_VERSION = '2.3.0';
 
 export interface ExtensionBuildConfig {
   syncFolderName: string;
@@ -956,6 +956,117 @@ async function pageFetchTreasDetailsBatch(rowsBatch) {
   return out;
 }
 
+async function pageFetchMarkazBudgetRegistery(params) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const postJson = async (url, body) => {
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: hdrs,
+        body: JSON.stringify(body),
+      });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const endpoints = [
+    'https://uzasbo.uz/api/fin/BudgetRegistery/GetList',
+    'https://uzasbo.uz/api/budget/BudgetRegistery/GetList',
+  ];
+
+  const rowsOut = [];
+  for (const ep of endpoints) {
+    const firstPayload = {
+      page: 1,
+      pageSize: 100,
+      search: '',
+      sortBy: '',
+      orderType: 'asc',
+      total: 0,
+      financeYear: params.year,
+      startDate: '01.01.' + params.year,
+      endDate: '31.12.' + params.year,
+      settlementAccountCode: params.target.accountCode,
+      settlementAccountId: params.target.accountId,
+      orgSettlementAccountId: params.target.accountId,
+    };
+    let res = await postJson(ep, firstPayload);
+    let rows = (res && (res.rows || res.data)) || [];
+    let activePayload = firstPayload;
+
+    if (!rows.length && res) {
+      const minimalPayload = {
+        page: 1,
+        pageSize: 100,
+        search: '',
+        sortBy: '',
+        orderType: 'asc',
+        total: 0,
+        startDate: '01.01.' + params.year,
+        endDate: '31.12.' + params.year,
+        orgSettlementAccountId: params.target.accountId,
+      };
+      const res2 = await postJson(ep, minimalPayload);
+      const rows2 = (res2 && (res2.rows || res2.data)) || [];
+      if (rows2.length) {
+        rows = rows2;
+        activePayload = minimalPayload;
+      }
+    }
+
+    if (!rows.length) continue;
+    rowsOut.push(...rows);
+    for (let page = 2; page <= 20; page++) {
+      if (rows.length < 100) break;
+      const nextRes = await postJson(ep, Object.assign({}, activePayload, { page }));
+      const nextRows = (nextRes && (nextRes.rows || nextRes.data)) || [];
+      if (!nextRows.length) break;
+      rowsOut.push(...nextRows);
+      if (nextRows.length < 100) break;
+    }
+    break;
+  }
+
+  const enteredIdsSet = new Set();
+  const collectIds = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const tid = item.treasBudgetId ?? item.treasId ?? item.treasuryBudgetId ?? item.gaznaBudgetId;
+      const clean = String(tid ?? '').replace(/\\D/g, '');
+      if (clean && clean !== '0' && clean.length >= 5) enteredIdsSet.add(clean);
+      if (Array.isArray(item.children)) collectIds(item.children);
+      if (Array.isArray(item.subRows)) collectIds(item.subRows);
+    }
+  };
+  collectIds(rowsOut);
+
+  return {
+    rows: rowsOut,
+    enteredTreasBudgetIds: Array.from(enteredIdsSet),
+  };
+}
+
 async function pageFetchMarkazPaymentRegistry(params) {
   const findJwt = (storage) => {
     try {
@@ -1235,14 +1346,33 @@ async function runMarkazJob(job) {
 
     if (cancelRequested) continue;
 
+    await setJobState({
+      status: 'running',
+      mode: 'markaz',
+      percent: basePct + Math.round(spanPct * 0.72),
+      step: t.name + ' (' + t.suffix + '): Smetalar reestri (Terilgan IDlar)...',
+      detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length,
+      startedAt,
+    });
+    const regResult = await execInTab(tab.id, pageFetchMarkazBudgetRegistery, [{
+      year: job.year,
+      target: t,
+    }]);
+    const budgetRegistery = (regResult && Array.isArray(regResult.rows)) ? regResult.rows : [];
+    const enteredTreasBudgetIds = (regResult && Array.isArray(regResult.enteredTreasBudgetIds))
+      ? regResult.enteredTreasBudgetIds
+      : [];
+
+    if (cancelRequested) continue;
+
     let paymentRegistry = [];
     if (job.includePaymentRegistry) {
       await setJobState({
         status: 'running',
         mode: 'markaz',
-        percent: basePct + Math.round(spanPct * 0.78),
+        percent: basePct + Math.round(spanPct * 0.82),
         step: t.name + ' (' + t.suffix + '): To‘lovlar reestri yuklanmoqda...',
-        detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length,
+        detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length + ' · Reestr: ' + enteredTreasBudgetIds.length,
         startedAt,
       });
       const pr = await execInTab(tab.id, pageFetchMarkazPaymentRegistry, [{
@@ -1260,7 +1390,7 @@ async function runMarkazJob(job) {
       mode: 'markaz',
       percent: basePct + Math.round(spanPct * 0.92),
       step: t.name + ' (' + t.suffix + '): Papkaga saqlanmoqda...',
-      detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length + ' · To‘lov: ' + paymentRegistry.length,
+      detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length + ' · Reestr: ' + enteredTreasBudgetIds.length + ' · To‘lov: ' + paymentRegistry.length,
       startedAt,
     });
 
@@ -1274,6 +1404,8 @@ async function runMarkazJob(job) {
       orgSettlementAccountId: t.accountId,
       forma2,
       treasBudgets,
+      budgetRegistery,
+      enteredTreasBudgetIds,
       paymentRegistry,
     };
 
@@ -1283,7 +1415,7 @@ async function runMarkazJob(job) {
       mimeType: 'application/json;charset=utf-8',
     });
     savedLines.push(
-      '✓ ' + savedPath + ' (F2:' + f2Count + ', G‘azna:' + treasBudgets.length + ', To‘lov:' + paymentRegistry.length + ')'
+      '✓ ' + savedPath + ' (F2:' + f2Count + ', G‘azna:' + treasBudgets.length + ', Reestr:' + enteredTreasBudgetIds.length + ', To‘lov:' + paymentRegistry.length + ')'
     );
 
     if (forma2ExcelBase64) {
@@ -1727,7 +1859,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   <div class="body">
     <button id="btnMarkaz" class="action-btn btn-markaz" type="button">
       <span class="title">1. Markazni yuklash</span>
-      <span class="desc">Forma №2 + G‘azna smetalari + To‘lovlar (barcha X/R)</span>
+      <span class="desc">Forma №2 + G‘azna + Smetalar reestri + To‘lovlar</span>
     </button>
 
     <button id="btnMtt32" class="action-btn btn-mtt" type="button">

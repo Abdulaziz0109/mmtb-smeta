@@ -10,6 +10,7 @@ import {
   FileSpreadsheet,
   FolderSync,
   KeyRound,
+  Landmark,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -52,6 +53,7 @@ import {
   MarkazPaymentRegistryRow,
   MttRedistributionPlan,
   parseMarkazBundleJson,
+  RegistryMatchInfo,
 } from './lib/smetaDistribution';
 import {
   exportAccountantQoldiqExcel,
@@ -95,6 +97,7 @@ import {
 import { DEFAULT_SYNC_FOLDER_NAME } from './lib/uzasboExtension';
 import { SmetaWorkspace } from './components/SmetaWorkspace';
 import { AccountantExportSelectionPayload, AppRole, SmetaLedgerView } from './components/SmetaLedgerView';
+import { GaznaSmetaView } from './components/GaznaSmetaView';
 import { BudgetChangesView } from './components/BudgetChangesView';
 import { Forma2SverkaView } from './components/Forma2SverkaView';
 import { ForecastAndArchiveView } from './components/ForecastAndArchiveView';
@@ -102,8 +105,10 @@ import { FolderSyncBridgeProps, UzasboDownloadView } from './components/UzasboDo
 import { RegistryAndRulesView } from './components/RegistryAndRulesView';
 import { AuthGateView, AuthStatusInfo } from './components/AuthGateView';
 import { AccountantAccessModal } from './components/AccountantAccessModal';
+import { sanitizeGaznaDocsForAccountant } from './lib/gaznaViewHelpers';
 
-type NavKey = 'smeta' | 'ledger' | 'changes' | 'sverka' | 'forecast' | 'uzasbo' | 'registry';
+type NavKey = 'smeta' | 'ledger' | 'gazna' | 'changes' | 'sverka' | 'forecast' | 'uzasbo' | 'registry';
+type AccountantNavKey = 'ledger' | 'gazna';
 
 interface AuthSession {
   role: AppRole;
@@ -126,10 +131,12 @@ const LS_ECO_LAST_NAV = 'mmtb_eco_last_nav_v1';
 const LS_ECO_SIDEBAR_COLLAPSED = 'mmtb_eco_sidebar_collapsed_v1';
 const LS_ECO_MARKAZ_WORK = 'mmtb_eco_markaz_work_v1';
 const LS_ACC_LAST_YEAR = 'mmtb_acc_last_year_v1';
+const LS_ACC_LAST_NAV = 'mmtb_acc_last_nav_v1';
 
 const VALID_ECO_NAVS = new Set<NavKey>([
   'smeta',
   'ledger',
+  'gazna',
   'changes',
   'sverka',
   'forecast',
@@ -147,6 +154,16 @@ function readSavedEcoNav(): NavKey {
   return 'smeta';
 }
 
+function readSavedAccNav(): AccountantNavKey {
+  try {
+    const raw = localStorage.getItem(LS_ACC_LAST_NAV);
+    if (raw === 'gazna' || raw === 'ledger') return raw;
+  } catch {
+    // ignore
+  }
+  return 'ledger';
+}
+
 interface BrowserDirHandleLike {
   name: string;
   values: () => AsyncIterable<{ kind: string; name: string; getFile?: () => Promise<File> }>;
@@ -155,15 +172,17 @@ interface BrowserDirHandleLike {
 const ECONOMIST_NAV_ITEMS: Array<{ key: NavKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'smeta', label: 'Smeta va Kassa', icon: FileSpreadsheet },
   { key: 'ledger', label: 'Smeta Jadvali', icon: Table2 },
-  { key: 'changes', label: 'O‘zgarishlar (G‘azna)', icon: ArrowLeftRight },
+  { key: 'gazna', label: 'G‘azna smetalari', icon: Landmark },
+  { key: 'changes', label: '32 MTT Taqsimot', icon: ArrowLeftRight },
   { key: 'sverka', label: 'Forma №2 Sverka', icon: FileCheck2 },
   { key: 'forecast', label: 'Kelasi yil prognozi', icon: TrendingUp },
   { key: 'uzasbo', label: 'UzASBO Yuklash', icon: Terminal },
   { key: 'registry', label: '32 MTT va Lug‘at', icon: Building2 },
 ];
 
-const ACCOUNTANT_NAV_ITEMS: Array<{ key: NavKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+const ACCOUNTANT_NAV_ITEMS: Array<{ key: AccountantNavKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'ledger', label: 'Qoldiqlar Jadvali', icon: Table2 },
+  { key: 'gazna', label: 'G‘azna smetalari', icon: Landmark },
 ];
 
 function loadSaved<T>(key: string, fallback: T): T {
@@ -211,6 +230,7 @@ export default function App() {
 
   const role: AppRole = authSession?.role ?? (lockedPortal === 'accountant' ? 'accountant' : 'economist');
   const [activeNav, setActiveNav] = useState<NavKey>(() => readSavedEcoNav());
+  const [accountantNav, setAccountantNav] = useState<AccountantNavKey>(() => readSavedAccNav());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -243,6 +263,15 @@ export default function App() {
       // ignore
     }
   }, [activeNav, authSession?.role]);
+
+  useEffect(() => {
+    if (authSession?.role !== 'accountant') return;
+    try {
+      localStorage.setItem(LS_ACC_LAST_NAV, accountantNav);
+    } catch {
+      // ignore
+    }
+  }, [accountantNav, authSession?.role]);
 
   useEffect(() => {
     try {
@@ -459,11 +488,11 @@ export default function App() {
           return yearsList[0] ?? data.activeYear ?? 2026;
         });
         if (notify) {
-          showBanner('ok', `Qoldiqlar yangilandi (${formatUpdatedAtUz(data.lastUpdatedAt)}).`);
+          showBanner('ok', `Ma’lumotlar yangilandi (${formatUpdatedAtUz(data.lastUpdatedAt)}).`);
         }
       } catch {
         if (notify) {
-          showBanner('err', 'Qoldiqlarni serverdan yuklab bo‘lmadi.');
+          showBanner('err', 'Ma’lumotlarni serverdan yuklab bo‘lmadi.');
         }
       }
     },
@@ -504,7 +533,9 @@ export default function App() {
         null;
 
       // Restore Economist's last imported Markaz / G'azna / Forma №2 work across page refreshes
-      let savedBudgetDocs: BudgetChangeDoc[] = [];
+      let savedBudgetDocs: BudgetChangeDoc[] = Array.isArray(activeRec?.budgetDocs)
+        ? activeRec.budgetDocs
+        : [];
       let savedPlans: Record<string, MttRedistributionPlan> = {};
       let savedForma2Json: unknown = null;
       let savedForma2Name: string | null = null;
@@ -517,7 +548,9 @@ export default function App() {
             forma2JsonData?: unknown;
             forma2FileName?: string | null;
           };
-          if (Array.isArray(parsedWork.budgetDocs)) savedBudgetDocs = parsedWork.budgetDocs;
+          if (savedBudgetDocs.length === 0 && Array.isArray(parsedWork.budgetDocs)) {
+            savedBudgetDocs = parsedWork.budgetDocs;
+          }
           if (parsedWork.redistributionPlans && typeof parsedWork.redistributionPlans === 'object') {
             savedPlans = parsedWork.redistributionPlans;
           }
@@ -580,7 +613,7 @@ export default function App() {
       }
       setAuthSession(session);
       if (session.role === 'accountant') {
-        setActiveNav('ledger');
+        setAccountantNav(readSavedAccNav());
         fetchAccountantQoldiq(session.token, false);
       } else {
         setActiveNav(readSavedEcoNav());
@@ -632,7 +665,7 @@ export default function App() {
         };
         setAuthSession(verifiedSession);
         if (me.role === 'accountant') {
-          setActiveNav('ledger');
+          setAccountantNav(readSavedAccNav());
           fetchAccountantQoldiq(verifiedSession.token, false);
         } else {
           setActiveNav(readSavedEcoNav());
@@ -712,7 +745,7 @@ export default function App() {
     archivedChanges,
   ]);
 
-  // Sync active year's smetaInfo + pending changes into multi-year archive (Economist only)
+  // Sync active year's smetaInfo + pending changes + G'azna docs into multi-year archive (Economist only)
   useEffect(() => {
     if (authSession?.role !== 'economist' || !economistHydrated || !smetaInfo) return;
     setYearArchive((prev) => {
@@ -727,6 +760,7 @@ export default function App() {
         savedAt: economistLastUpdatedAt || existing?.savedAt || new Date().toISOString(),
         smetaInfo,
         pendingChanges: effectiveChanges,
+        budgetDocs,
         note: existing?.note,
       };
       return {
@@ -737,7 +771,7 @@ export default function App() {
         },
       };
     });
-  }, [authSession?.role, economistHydrated, smetaInfo, activeYear, activeMonth, effectiveChanges, economistLastUpdatedAt]);
+  }, [authSession?.role, economistHydrated, smetaInfo, activeYear, activeMonth, effectiveChanges, budgetDocs, economistLastUpdatedAt]);
 
   useEffect(() => {
     if (authSession?.role !== 'economist' || !economistHydrated) return;
@@ -772,11 +806,11 @@ export default function App() {
     };
   }, [visualDirectives]);
 
-  // Auto-publish sanitized Qoldiq-only snapshots + full Economist archive to server whenever Economist updates data
+  // Auto-publish sanitized Qoldiq + G'azna snapshots & full Economist archive to server whenever Economist updates data
   useEffect(() => {
     if (authSession?.role !== 'economist' || !economistHydrated) return;
     const yearKeys = Object.keys(yearArchive.years);
-    if (yearKeys.length === 0) return;
+    if (yearKeys.length === 0 && budgetDocs.length === 0) return;
 
     const updatedStamp = economistLastUpdatedAt || new Date().toISOString();
     const signature = JSON.stringify({
@@ -784,8 +818,18 @@ export default function App() {
       updatedStamp,
       years: yearKeys.map((k) => {
         const r = yearArchive.years[Number(k)];
-        return [r.year, r.activeMonth, r.smetaInfo.fileName, r.pendingChanges.length];
+        return [
+          r.year,
+          r.activeMonth,
+          r.smetaInfo.fileName,
+          r.pendingChanges.length,
+          (r.budgetDocs || []).length,
+        ];
       }),
+      activeBudgetDocs: budgetDocs.map(
+        (d) =>
+          `${d.id}:${d.docSum}:${d.lines.length}:${d.alreadyEntered ? 1 : 0}:${d.registryDocNumber || ''}`
+      ),
       errorSheets: Object.values(visualDirectives)
         .filter((d) => d.status === 'error')
         .map((d) => d.sheetName),
@@ -798,6 +842,7 @@ export default function App() {
       for (const rec of Object.values(yearArchive.years)) {
         if (!rec.smetaInfo) continue;
         const dirs = rec.year === activeYear ? visualDirectives : {};
+        const docsForYear = rec.year === activeYear ? budgetDocs : rec.budgetDocs;
         publishedYears[rec.year] = buildAccountantQoldiqSnapshot(
           rec.smetaInfo,
           rec.pendingChanges,
@@ -806,7 +851,22 @@ export default function App() {
           rec.activeMonth,
           dirs,
           rec.savedAt || updatedStamp,
-          accountGroups
+          accountGroups,
+          docsForYear
+        );
+      }
+
+      if (!publishedYears[activeYear] && budgetDocs.length > 0) {
+        publishedYears[activeYear] = buildAccountantQoldiqSnapshot(
+          null,
+          [],
+          bogchalar,
+          activeYear,
+          activeMonth,
+          {},
+          updatedStamp,
+          accountGroups,
+          budgetDocs
         );
       }
 
@@ -849,13 +909,15 @@ export default function App() {
     economistHydrated,
     yearArchive,
     activeYear,
+    activeMonth,
     bogchalar,
     accountGroups,
+    budgetDocs,
     visualDirectives,
     economistLastUpdatedAt,
   ]);
 
-  // Active Accountant Qoldiq-only view model
+  // Active Accountant Qoldiq + G'azna view model
   const activeAccountantSnapshot = useMemo(() => {
     if (!accountantStore) return null;
     return accountantStore.years[accountantSelectedYear] ?? null;
@@ -865,6 +927,11 @@ export default function App() {
     if (!activeAccountantSnapshot) return null;
     return snapshotToQoldiqViewModel(activeAccountantSnapshot);
   }, [activeAccountantSnapshot]);
+
+  const economistGaznaDocs = useMemo(
+    () => sanitizeGaznaDocsForAccountant(budgetDocs),
+    [budgetDocs]
+  );
 
   const accountantSelectableYears = useMemo(() => {
     if (!accountantStore?.years) return [accountantSelectedYear];
@@ -939,7 +1006,7 @@ export default function App() {
     setForma2Buffer(null);
     setForma2JsonData(null);
     setForma2FileName(null);
-    setBudgetDocs([]);
+    setBudgetDocs(rec?.budgetDocs ?? []);
     setRedistributionPlans({});
     setManualAssignments({});
     const nextMonth = rec?.activeMonth ?? 1;
@@ -1221,7 +1288,21 @@ export default function App() {
           const map = new Map(prev.map((d) => [d.id, d]));
           for (const d of bundle.budgetDocs) {
             const existing = map.get(d.id);
-            map.set(d.id, { ...d, alreadyEntered: existing?.alreadyEntered ?? d.alreadyEntered ?? false });
+            map.set(d.id, {
+              ...d,
+              alreadyEntered: bundle.hasRegistryMatch
+                ? Boolean(d.alreadyEntered)
+                : existing?.alreadyEntered ?? d.alreadyEntered ?? false,
+              registryDocId: bundle.hasRegistryMatch
+                ? d.registryDocId
+                : d.registryDocId ?? existing?.registryDocId,
+              registryDocNumber: bundle.hasRegistryMatch
+                ? d.registryDocNumber
+                : d.registryDocNumber ?? existing?.registryDocNumber,
+              registryStatus: bundle.hasRegistryMatch
+                ? d.registryStatus
+                : d.registryStatus ?? existing?.registryStatus,
+            });
           }
           return Array.from(map.values());
         });
@@ -1234,7 +1315,16 @@ export default function App() {
       markDataUpdatedNow();
       const parts: string[] = [];
       if (bundle.hasForma2) parts.push(`Forma №2 (${bundle.forma2Count} qator)`);
-      if (bundle.budgetDocs.length > 0) parts.push(`G‘azna smetalari (${bundle.budgetDocs.length} ta)`);
+      if (bundle.budgetDocs.length > 0) {
+        if (bundle.hasRegistryMatch) {
+          const enteredCount = bundle.budgetDocs.filter((d) => d.alreadyEntered).length;
+          parts.push(
+            `G‘azna smetalari (${bundle.budgetDocs.length} ta · Terilgan: ${enteredCount}, Terilmagan: ${bundle.budgetDocs.length - enteredCount})`
+          );
+        } else {
+          parts.push(`G‘azna smetalari (${bundle.budgetDocs.length} ta)`);
+        }
+      }
       if (bundle.paymentRegistryRows.length > 0) parts.push(`To‘lovlar reestri (${bundle.paymentRegistryRows.length} ta)`);
       showBanner('ok', `${file.name} yuklandi: ${parts.join(', ')}.`);
     } catch {
@@ -1270,6 +1360,47 @@ export default function App() {
       prev.map((d) => (d.id === docId ? { ...d, alreadyEntered: !d.alreadyEntered } : d))
     );
     markDataUpdatedNow();
+  };
+
+  const handleApplyRegistryMatches = (
+    matches: Map<string, RegistryMatchInfo>,
+    markUnmatchedAsPending: boolean
+  ) => {
+    if (matches.size === 0) return;
+    let matchedCount = 0;
+    const nextDocs = budgetDocs.map((d) => {
+      const tid = String(d.treasBudgetId || '').replace(/\D/g, '');
+      const id = String(d.id || '').replace(/\D/g, '');
+      const hit = (tid && matches.get(tid)) || (id && matches.get(id));
+      if (hit) {
+        matchedCount += 1;
+        return {
+          ...d,
+          alreadyEntered: true,
+          registryDocId: hit.registryDocId || d.registryDocId,
+          registryDocNumber: hit.registryDocNumber || d.registryDocNumber,
+          registryStatus: hit.registryStatus || d.registryStatus,
+        };
+      }
+      if (markUnmatchedAsPending) {
+        return {
+          ...d,
+          alreadyEntered: false,
+          registryDocId: undefined,
+          registryDocNumber: undefined,
+          registryStatus: undefined,
+        };
+      }
+      return d;
+    });
+    const totalEntered = nextDocs.filter((d) => d.alreadyEntered).length;
+    const totalPending = nextDocs.length - totalEntered;
+    setBudgetDocs(nextDocs);
+    markDataUpdatedNow();
+    showBanner(
+      'ok',
+      `Smetalar reestri solishtirildi (${matchedCount} ta mos keldi): jami ${totalEntered} ta «Terilgan», ${totalPending} ta «Terilmagan».`
+    );
   };
 
   // Automatic Sync Folder Ingestion Engine (classifies & routes Markaz JSON, 32 MTT JSON, Forma №2, So‘rovnoma, optional Smeta)
@@ -1348,7 +1479,21 @@ export default function App() {
                 const map = new Map(prev.map((d) => [d.id, d]));
                 for (const d of bundle.budgetDocs) {
                   const existing = map.get(d.id);
-                  map.set(d.id, { ...d, alreadyEntered: existing?.alreadyEntered ?? d.alreadyEntered ?? false });
+                  map.set(d.id, {
+                    ...d,
+                    alreadyEntered: bundle.hasRegistryMatch
+                      ? Boolean(d.alreadyEntered)
+                      : existing?.alreadyEntered ?? d.alreadyEntered ?? false,
+                    registryDocId: bundle.hasRegistryMatch
+                      ? d.registryDocId
+                      : d.registryDocId ?? existing?.registryDocId,
+                    registryDocNumber: bundle.hasRegistryMatch
+                      ? d.registryDocNumber
+                      : d.registryDocNumber ?? existing?.registryDocNumber,
+                    registryStatus: bundle.hasRegistryMatch
+                      ? d.registryStatus
+                      : d.registryStatus ?? existing?.registryStatus,
+                  });
                 }
                 return Array.from(map.values());
               });
@@ -1358,7 +1503,16 @@ export default function App() {
             }
             const parts: string[] = [];
             if (bundle.hasForma2) parts.push(`Forma №2 (${bundle.forma2Count})`);
-            if (bundle.budgetDocs.length > 0) parts.push(`G‘azna (${bundle.budgetDocs.length} ta)`);
+            if (bundle.budgetDocs.length > 0) {
+              if (bundle.hasRegistryMatch) {
+                const enteredCount = bundle.budgetDocs.filter((d) => d.alreadyEntered).length;
+                parts.push(
+                  `G‘azna (${bundle.budgetDocs.length} ta · ${enteredCount} terilgan)`
+                );
+              } else {
+                parts.push(`G‘azna (${bundle.budgetDocs.length} ta)`);
+              }
+            }
             if (bundle.paymentRegistryRows.length > 0) parts.push(`To‘lovlar (${bundle.paymentRegistryRows.length} ta)`);
             importedCount += 1;
             newLogs.push({
@@ -1874,6 +2028,7 @@ export default function App() {
       .filter((x): x is SorovnomaParsed => x !== null);
 
     const f2Demo = createDemoForma2Buffer();
+    const demoBudgetDocs = createDemoBudgetChangeDocs();
 
     setYearArchive((prev) => ({
       ...prev,
@@ -1896,6 +2051,7 @@ export default function App() {
           savedAt: nowIso,
           smetaInfo: info2026,
           pendingChanges: [],
+          budgetDocs: demoBudgetDocs,
           note: '2026-yil joriy ishchi smeta',
         },
       },
@@ -1910,7 +2066,7 @@ export default function App() {
     setForma2Buffer(f2Demo.buffer);
     setForma2JsonData(null);
     setForma2FileName(f2Demo.fileName);
-    setBudgetDocs(createDemoBudgetChangeDocs());
+    setBudgetDocs(demoBudgetDocs);
     setRedistributionPlans({});
 
     setManualAssignments({});
@@ -1977,7 +2133,7 @@ export default function App() {
   }
 
   const visibleNavItems = role === 'accountant' ? ACCOUNTANT_NAV_ITEMS : ECONOMIST_NAV_ITEMS;
-  const effectiveNav: NavKey = role === 'accountant' ? 'ledger' : activeNav;
+  const effectiveNav: NavKey = role === 'accountant' ? accountantNav : activeNav;
   const currentNavLabel = visibleNavItems.find((n) => n.key === effectiveNav)?.label ?? 'Smeta va Kassa';
   const displayedYear = role === 'accountant' ? accountantSelectedYear : activeYear;
   const displayedMonthLabel =
@@ -2247,15 +2403,37 @@ export default function App() {
                 </div>
               </>
             ) : (
-              /* Unified Single-Row Accountant Header Left: Brand + Year + Title (NO left sidebar!) */
+              /* Unified Single-Row Accountant Header Left: Brand + 2-Tab Nav + Year (NO left sidebar!) */
               <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                 <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
                   MMTB Smeta
                 </span>
                 <span className="text-slate-300 hidden sm:inline" aria-hidden="true">/</span>
-                <span className="text-sm font-semibold text-teal-800 whitespace-nowrap">
-                  Qoldiqlar Jadvali
-                </span>
+                <nav
+                  aria-label="Buxgalter bo‘limlari"
+                  className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg"
+                >
+                  {ACCOUNTANT_NAV_ITEMS.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = accountantNav === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setAccountantNav(item.key)}
+                        aria-current={isActive ? 'page' : undefined}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                          isActive
+                            ? 'bg-white text-teal-800 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`} />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
                 <select
                   aria-label="Moliya yili"
                   value={accountantSelectedYear}
@@ -2305,15 +2483,17 @@ export default function App() {
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  disabled={isExportingAccountant || !canDownloadAccountantHeader}
-                  onClick={() => handleExportAccountantExcel(accExportSelection ?? undefined)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{isExportingAccountant ? 'Tayyorlanmoqda...' : 'Excel yuklab olish (.xlsx)'}</span>
-                </button>
+                {effectiveNav === 'ledger' && (
+                  <button
+                    type="button"
+                    disabled={isExportingAccountant || !canDownloadAccountantHeader}
+                    onClick={() => handleExportAccountantExcel(accExportSelection ?? undefined)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isExportingAccountant ? 'Tayyorlanmoqda...' : 'Excel yuklab olish (.xlsx)'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -2458,6 +2638,39 @@ export default function App() {
                   : undefined
               }
               onLoadDemo={handleLoadDemo}
+            />
+          )}
+
+          {effectiveNav === 'gazna' && (
+            <GaznaSmetaView
+              role={role}
+              year={displayedYear}
+              docs={
+                role === 'accountant'
+                  ? activeAccountantSnapshot?.gaznaDocs ?? []
+                  : economistGaznaDocs
+              }
+              accountGroups={
+                role === 'accountant'
+                  ? activeAccountantSnapshot?.accountGroups
+                  : accountGroups.map((g) => ({
+                      id: g.id,
+                      name: g.name,
+                      centralAccountCode: g.centralAccountCode,
+                    }))
+              }
+              onImportMarkazJson={role === 'economist' ? handleImportMarkazJson : undefined}
+              onToggleDocEntered={role === 'economist' ? handleToggleBudgetDocEntered : undefined}
+              onApplyRegistryMatches={role === 'economist' ? handleApplyRegistryMatches : undefined}
+              onLoadDemo={role === 'economist' ? handleLoadDemo : undefined}
+              onOpenDistribution={
+                role === 'economist' ? () => setActiveNav('changes') : undefined
+              }
+              onRefreshAccountant={
+                role === 'accountant' && authSession
+                  ? () => fetchAccountantQoldiq(authSession.token, true)
+                  : undefined
+              }
             />
           )}
 

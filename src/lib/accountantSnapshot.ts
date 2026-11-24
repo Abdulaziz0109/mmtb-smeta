@@ -14,6 +14,8 @@ import {
   SmetaSheetLayout,
   SmetaWorkbookInfo,
 } from './smetaEngine';
+import { BudgetChangeDoc } from './smetaDistribution';
+import { GaznaDocView, sanitizeGaznaDocsForAccountant } from './gaznaViewHelpers';
 
 /**
  * Sanitized treasury account metadata exposed to the Accountant (Buxgalter) filter bar.
@@ -50,6 +52,7 @@ export interface AccountantYearQoldiqSnapshot {
   updatedAt: string; // ISO timestamp
   sheets: AccountantSheetQoldiq[];
   accountGroups?: AccountantAccountGroupOption[];
+  gaznaDocs?: GaznaDocView[];
 }
 
 const SALARY_CODE_SET = new Set(
@@ -121,44 +124,49 @@ export function filterSheetsByAccountGroup(
 }
 
 export function buildAccountantQoldiqSnapshot(
-  smetaInfo: SmetaWorkbookInfo,
+  smetaInfo: SmetaWorkbookInfo | null,
   pendingChanges: SmetaChangeEntry[],
   bogchalar: KindergartenInfo[],
   year: number,
   activeMonth: number,
   visualDirectives: Record<string, SheetVisualDirective>,
   updatedAt: string,
-  accountGroups?: TreasuryAccountGroup[]
+  accountGroups?: TreasuryAccountGroup[],
+  budgetDocs?: BudgetChangeDoc[]
 ): AccountantYearQoldiqSnapshot {
-  const expenseSheets = smetaInfo.sheetNames.filter((n) => /^\d{2}\s\d{2}\s\d{3}$/.test(n));
+  const expenseSheets = smetaInfo
+    ? smetaInfo.sheetNames.filter((n) => /^\d{2}\s\d{2}\s\d{3}$/.test(n))
+    : [];
   const sheets: AccountantSheetQoldiq[] = [];
 
-  for (const sh of expenseSheets) {
-    const ledger = buildSheetLedgerData(smetaInfo, sh, pendingChanges, bogchalar);
-    if (!ledger) continue;
-    const dir = visualDirectives[sh];
-    const totalsByMonth: Record<number, number> = {};
-    for (let m = 1; m <= 12; m++) {
-      totalsByMonth[m] = ledger.totalsByMonth[m]?.qoldiq ?? 0;
-    }
+  if (smetaInfo) {
+    for (const sh of expenseSheets) {
+      const ledger = buildSheetLedgerData(smetaInfo, sh, pendingChanges, bogchalar);
+      if (!ledger) continue;
+      const dir = visualDirectives[sh];
+      const totalsByMonth: Record<number, number> = {};
+      for (let m = 1; m <= 12; m++) {
+        totalsByMonth[m] = ledger.totalsByMonth[m]?.qoldiq ?? 0;
+      }
 
-    sheets.push({
-      sheetName: sh,
-      title: EXPENSE_CODE_LABELS[sh] || '',
-      status: dir?.status ?? 'unchecked',
-      reason: dir?.status === 'error' ? 'Qoldiq aniqlashtirilmoqda' : '',
-      rows: ledger.rows.map((r) => {
-        const qoldiqByMonth: Record<number, number> = {};
-        for (let m = 1; m <= 12; m++) {
-          qoldiqByMonth[m] = r.months[m]?.qoldiq ?? 0;
-        }
-        return {
-          bogchaNum: r.bogchaNum,
-          qoldiqByMonth,
-        };
-      }),
-      totalsByMonth,
-    });
+      sheets.push({
+        sheetName: sh,
+        title: EXPENSE_CODE_LABELS[sh] || '',
+        status: dir?.status ?? 'unchecked',
+        reason: dir?.status === 'error' ? 'Qoldiq aniqlashtirilmoqda' : '',
+        rows: ledger.rows.map((r) => {
+          const qoldiqByMonth: Record<number, number> = {};
+          for (let m = 1; m <= 12; m++) {
+            qoldiqByMonth[m] = r.months[m]?.qoldiq ?? 0;
+          }
+          return {
+            bogchaNum: r.bogchaNum,
+            qoldiqByMonth,
+          };
+        }),
+        totalsByMonth,
+      });
+    }
   }
 
   const sanitizedGroups: AccountantAccountGroupOption[] = (
@@ -171,13 +179,19 @@ export function buildAccountantQoldiqSnapshot(
     centralAccountCode: g.centralAccountCode,
   }));
 
+  const gaznaDocs =
+    Array.isArray(budgetDocs) && budgetDocs.length > 0
+      ? sanitizeGaznaDocsForAccountant(budgetDocs)
+      : [];
+
   return {
     year,
-    fileName: smetaInfo.fileName,
+    fileName: smetaInfo?.fileName || '',
     activeMonth,
     updatedAt,
     sheets,
     accountGroups: sanitizedGroups,
+    gaznaDocs,
   };
 }
 

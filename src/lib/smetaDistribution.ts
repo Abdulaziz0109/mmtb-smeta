@@ -32,8 +32,14 @@ export interface BudgetChangeDoc {
   settlementAccount: string;
   lines: BudgetChangeLine[];
   source: 'uzasbo_json' | 'manual' | 'demo';
-  /** Economist manually marks documents already entered in Smeta so they are excluded from pending targets */
+  /** Economist or auto-synced Smetalar reestri marks documents already entered in UzASBO */
   alreadyEntered?: boolean;
+  /** Matched Smetalar reestri (BudgetRegistery) document ID, e.g. "3304984" */
+  registryDocId?: string;
+  /** Matched Smetalar reestri document number, e.g. "367" */
+  registryDocNumber?: string;
+  /** Matched Smetalar reestri status, e.g. "To'langan" */
+  registryStatus?: string;
 }
 
 export interface MarkazPaymentRegistryRow {
@@ -95,6 +101,13 @@ export interface SmetaDeltaComparison {
   status: 'entered' | 'partial' | 'unentered';
 }
 
+export interface RegistryMatchInfo {
+  treasBudgetId: string;
+  registryDocId?: string;
+  registryDocNumber?: string;
+  registryStatus?: string;
+}
+
 export interface ParsedMarkazBundle {
   accountCode: string;
   accountId: number | null;
@@ -105,6 +118,8 @@ export interface ParsedMarkazBundle {
   forma2Count: number;
   budgetDocs: BudgetChangeDoc[];
   paymentRegistryRows: MarkazPaymentRegistryRow[];
+  hasRegistryMatch?: boolean;
+  enteredRegistryCount?: number;
 }
 
 function round2(n: number): number {
@@ -316,10 +331,158 @@ export function parseBudgetRegisteryDocs(
       lines,
       source,
       alreadyEntered: Boolean(r.alreadyEntered),
+      ...(typeof r.registryDocId === 'string' && r.registryDocId ? { registryDocId: r.registryDocId } : {}),
+      ...(typeof r.registryDocNumber === 'string' && r.registryDocNumber
+        ? { registryDocNumber: r.registryDocNumber }
+        : {}),
+      ...(typeof r.registryStatus === 'string' && r.registryStatus ? { registryStatus: r.registryStatus } : {}),
     });
   }
 
   return docs;
+}
+
+/**
+ * Extracts entered Kazna-Klient smeta IDs (`treasBudgetId`, e.g. "301517331") from:
+ * 1. UzASBO `BudgetRegistery/GetList` JSON (rows, nested children/subRows, or `enteredTreasBudgetIds` array)
+ * 2. Plain text / TSV copied directly from UzASBO Markaz → Hujjat → Smetalar reestri table
+ * Returns a Map keyed by normalized numeric Kazna-Klient smeta ID.
+ */
+export function extractEnteredRegistryMatches(
+  rawInput: unknown,
+  knownDocs?: Array<{ id: string; treasBudgetId: string }>
+): Map<string, RegistryMatchInfo> {
+  const matches = new Map<string, RegistryMatchInfo>();
+
+  const registerId = (
+    rawTreasId: unknown,
+    meta?: { registryDocId?: string; registryDocNumber?: string; registryStatus?: string }
+  ) => {
+    const clean = String(rawTreasId ?? '').replace(/\D/g, '').trim();
+    if (!clean || clean === '0' || clean.length < 5 || clean.length > 14) return;
+    const prev = matches.get(clean);
+    matches.set(clean, {
+      treasBudgetId: clean,
+      registryDocId: meta?.registryDocId || prev?.registryDocId,
+      registryDocNumber: meta?.registryDocNumber || prev?.registryDocNumber,
+      registryStatus: meta?.registryStatus || prev?.registryStatus,
+    });
+  };
+
+  const walkObject = (node: unknown) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (typeof item === 'string' || typeof item === 'number') {
+          registerId(item);
+        } else {
+          walkObject(item);
+        }
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    const obj = node as Record<string, unknown>;
+
+    const tid =
+      obj.treasBudgetId ??
+      obj.treasId ??
+      obj.treasuryBudgetId ??
+      obj.gaznaBudgetId ??
+      obj.kaznaBudgetId ??
+      obj.kaznaClientBudgetId;
+    if (tid !== undefined && tid !== null && String(tid).trim() !== '' && String(tid).trim() !== '0') {
+      registerId(tid, {
+        registryDocId: obj.id !== undefined ? String(obj.id).trim() : undefined,
+        registryDocNumber:
+          obj.docNumber !== undefined && String(obj.docNumber).trim()
+            ? String(obj.docNumber).trim()
+            : undefined,
+        registryStatus:
+          typeof obj.status === 'string' && obj.status.trim()
+            ? obj.status.trim()
+            : typeof obj.state === 'string' && obj.state.trim()
+              ? obj.state.trim()
+              : undefined,
+      });
+    }
+
+    for (const key of ['enteredTreasBudgetIds', 'budgetRegistery', 'rows', 'data', 'items', 'children', 'subRows', 'childList']) {
+      if (obj[key]) walkObject(obj[key]);
+    }
+  };
+
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return matches;
+    // Try JSON first in case user pasted BudgetRegistery JSON directly
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        walkObject(parsed);
+        if (matches.size > 0) return matches;
+      } catch {
+        // Fall through to tabular text extraction
+      }
+    }
+
+    const knownIdSet = new Set<string>();
+    if (Array.isArray(knownDocs)) {
+      for (const d of knownDocs) {
+        const t = String(d.treasBudgetId || '').replace(/\D/g, '');
+        const i = String(d.id || '').replace(/\D/g, '');
+        if (t && t !== '0') knownIdSet.add(t);
+        if (i && i !== '0') knownIdSet.add(i);
+      }
+    }
+
+    const lines = trimmed.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      // Parse UzASBO Smetalar reestri tabular row:
+      // [ID] [Year] [DocNumber] [Date] ... [Kazna-Klient smeta ID si]
+      const cols = line
+        .split(/\t+/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      let rowDocId: string | undefined;
+      let rowDocNum: string | undefined;
+      let rowStatus: string | undefined;
+      if (cols.length >= 4 && /^\d{5,9}$/.test(cols[0]) && /^20\d{2}$/.test(cols[1])) {
+        rowDocId = cols[0];
+        rowDocNum = cols[2];
+        const statusCol = cols.find((c) => /to['‘’`]?langan|tasdiqlangan|qabul|принят|утверж/i.test(c));
+        if (statusCol) rowStatus = statusCol;
+      } else {
+        const spaceHead = line.trim().match(/^(\d{5,9})\s+(20\d{2})\s+(\S+)/);
+        if (spaceHead) {
+          rowDocId = spaceHead[1];
+          rowDocNum = spaceHead[3];
+        }
+      }
+
+      // Extract standalone numeric tokens (avoiding 27-digit treasury accounts and decimal money amounts)
+      const tokens = line.match(/(?<![\d.,])\d{6,12}(?![\d.,])/g) || [];
+      for (const tok of tokens) {
+        if (tok === rowDocId) continue;
+        // Skip 7-digit expense codes (41xxxxx..49xxxxx) unless explicitly in knownIdSet
+        const looksLikeExpenseCode = /^4[1-9]\d{5}$/.test(tok);
+        const isKnown = knownIdSet.size > 0 && knownIdSet.has(tok);
+        const isLikelyGaznaId = !looksLikeExpenseCode && tok.length >= 8 && tok.length <= 12;
+        if (isKnown || isLikelyGaznaId) {
+          registerId(tok, {
+            registryDocId: rowDocId,
+            registryDocNumber: rowDocNum,
+            registryStatus: rowStatus,
+          });
+        }
+      }
+    }
+    return matches;
+  }
+
+  walkObject(rawInput);
+  return matches;
 }
 
 export function parsePaymentRegistryRows(rawList: unknown): MarkazPaymentRegistryRow[] {
@@ -456,8 +619,45 @@ export function parseMarkazBundleJson(rawJson: unknown): ParsedMarkazBundle {
 
   // Detect TreasBudget / BudgetRegistery payload
   let budgetDocs: BudgetChangeDoc[] = [];
+  let hasRegistryMatch = false;
+  let enteredRegistryCount = 0;
+
   if (obj.treasBudgets) {
     budgetDocs = parseBudgetRegisteryDocs(obj.treasBudgets, 'uzasbo_json', accountCode);
+    if (obj.budgetRegistery || obj.enteredTreasBudgetIds) {
+      const regMatches = extractEnteredRegistryMatches(
+        {
+          budgetRegistery: obj.budgetRegistery,
+          enteredTreasBudgetIds: obj.enteredTreasBudgetIds,
+        },
+        budgetDocs
+      );
+      const hasRegRows =
+        (Array.isArray(obj.budgetRegistery) && obj.budgetRegistery.length > 0) ||
+        (Array.isArray(obj.enteredTreasBudgetIds) && obj.enteredTreasBudgetIds.length > 0);
+      if (hasRegRows || regMatches.size > 0) {
+        hasRegistryMatch = true;
+        budgetDocs = budgetDocs.map((doc) => {
+          const cleanTid = String(doc.treasBudgetId || '').replace(/\D/g, '');
+          const cleanId = String(doc.id || '').replace(/\D/g, '');
+          const match = (cleanTid && regMatches.get(cleanTid)) || (cleanId && regMatches.get(cleanId)) || null;
+          if (match) {
+            enteredRegistryCount += 1;
+            return {
+              ...doc,
+              alreadyEntered: true,
+              registryDocId: match.registryDocId || doc.registryDocId,
+              registryDocNumber: match.registryDocNumber || doc.registryDocNumber,
+              registryStatus: match.registryStatus || doc.registryStatus,
+            };
+          }
+          return {
+            ...doc,
+            alreadyEntered: false,
+          };
+        });
+      }
+    }
   } else if (obj.budgetRegistery) {
     budgetDocs = parseBudgetRegisteryDocs(obj.budgetRegistery, 'uzasbo_json', accountCode);
   } else if (Array.isArray(obj.budgetDocs)) {
@@ -490,6 +690,7 @@ export function parseMarkazBundleJson(rawJson: unknown): ParsedMarkazBundle {
     forma2Count,
     budgetDocs,
     paymentRegistryRows,
+    ...(hasRegistryMatch ? { hasRegistryMatch, enteredRegistryCount } : {}),
   };
 }
 
@@ -1100,7 +1301,10 @@ export function createDemoBudgetChangeDocs(): BudgetChangeDoc[] {
       docSum: -15000000,
       settlementAccount: DEFAULT_MARKAZ_SETTLEMENT_ACCOUNT,
       source: 'demo',
-      alreadyEntered: false,
+      alreadyEntered: true,
+      registryDocId: '3304984',
+      registryDocNumber: '367',
+      registryStatus: "To'langan",
       lines: [
         {
           sheet: '42 22 000',

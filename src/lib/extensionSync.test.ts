@@ -66,7 +66,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   });
   const manifest = JSON.parse(files['manifest.json']);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '2.2.0');
+  assert.equal(manifest.version, '2.3.0');
   assert.ok(manifest.permissions.includes('downloads'));
   assert.ok(manifest.permissions.includes('scripting'));
   assert.ok(manifest.permissions.includes('tabs'));
@@ -109,6 +109,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   assert.ok(files['background.js'].includes('/api/fin-r/Report/PrintReportFormN2'));
   assert.ok(files['background.js'].includes('/api/treas/TreasBudget/GetList'));
   assert.ok(files['background.js'].includes('/api/treas/TreasBudget/Get/'));
+  assert.ok(files['background.js'].includes('/api/fin/BudgetRegistery/GetList'));
   assert.ok(files['background.js'].includes('/api/fin/PaymentRegistry/GetList'));
   assert.ok(files['background.js'].includes('/api/adm/Account/GetAuthInfo'));
   assert.ok(files['background.js'].includes('/api/idm/Account/SetOrganization'));
@@ -147,7 +148,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
     fs.writeFileSync(path.join(extDir, 'content.js'), '// legacy badge');
     const r1 = exportUnpackedExtension(tmpRoot);
     const r2 = exportUnpackedExtension(tmpRoot);
-    assert.equal(r1.version, '2.2.0');
+    assert.equal(r1.version, '2.3.0');
     assert.equal(r1.buildId.length, 12);
     assert.equal(r1.buildId, r2.buildId);
     assert.equal(fs.existsSync(path.join(extDir, 'content.js')), false);
@@ -347,5 +348,176 @@ test('formatMoneyForClipboard formats integers, decimals, negatives, and edge ca
   assert.equal(formatMoneyForClipboard(123456.7), '123456.7');
   assert.equal(formatMoneyForClipboard(Number.NaN), '0');
 });
+
+test('gaznaViewHelpers sanitizes, filters, and aggregates G‘azna smeta documents cleanly', async () => {
+  const {
+    sanitizeGaznaDocsForAccountant,
+    filterGaznaDocs,
+    aggregateGaznaMatrix,
+    collectGaznaExpenseOptions,
+    parseDocDateSortKey,
+  } = await import('./gaznaViewHelpers');
+  const { createDemoBudgetChangeDocs } = await import('./smetaDistribution');
+
+  const rawDocs = createDemoBudgetChangeDocs();
+  // Mark one Economist-only field to verify it is stripped
+  rawDocs[0].alreadyEntered = true;
+
+  const sanitized = sanitizeGaznaDocsForAccountant(rawDocs);
+  assert.equal(sanitized.length, rawDocs.length);
+  for (const d of sanitized) {
+    assert.equal('alreadyEntered' in d, false);
+    assert.equal('source' in d, false);
+    assert.ok(d.lines.every((l) => l.title.length > 0));
+  }
+  // Sorted newest-first chronologically (DD.MM.YYYY -> YYYYMMDD)
+  for (let i = 1; i < sanitized.length; i++) {
+    assert.ok(
+      parseDocDateSortKey(sanitized[i - 1].docOn) >= parseDocDateSortKey(sanitized[i].docOn)
+    );
+  }
+
+  // Expense code options & filtering by sheet
+  const expOpts = collectGaznaExpenseOptions(sanitized);
+  assert.ok(expOpts.length >= 2);
+  const targetSheet = expOpts[0].sheet;
+  const bySheet = filterGaznaDocs(sanitized, { sheet: targetSheet });
+  assert.ok(bySheet.length >= 1);
+  assert.ok(bySheet.every((d) => d.lines.some((l) => l.sheet === targetSheet)));
+
+  // Filter by settlementAccount
+  const firstAcc = sanitized[0].settlementAccount;
+  const byAcc = filterGaznaDocs(sanitized, { accountCode: firstAcc });
+  assert.ok(byAcc.length >= 1);
+  assert.ok(byAcc.every((d) => d.settlementAccount === firstAcc));
+
+  // Filter by query matching modda code or G'azna ID
+  const firstGaznaId = sanitized[0].treasBudgetId || sanitized[0].id;
+  const byId = filterGaznaDocs(sanitized, { query: firstGaznaId });
+  assert.ok(byId.some((d) => d.id === sanitized[0].id));
+
+  // Aggregate matrix sums match total of all docs & include per-doc breakdown entries
+  const matrix = aggregateGaznaMatrix(sanitized);
+  assert.ok(matrix.rows.length > 0);
+  for (const r of matrix.rows) {
+    assert.ok(r.entries.length >= 1);
+    const entrySum = r.entries.reduce((s, e) => s + e.annualTotal, 0);
+    assert.ok(Math.abs(entrySum - r.annualTotal) < 0.01);
+  }
+  const scopedMatrix = aggregateGaznaMatrix(bySheet, targetSheet);
+  assert.equal(scopedMatrix.rows.length, 1);
+  assert.equal(scopedMatrix.rows[0].sheet, targetSheet);
+
+  const expectedTotal = sanitized.reduce(
+    (sum, d) => sum + d.lines.reduce((ls, l) => ls + l.annualTotal, 0),
+    0
+  );
+  assert.ok(Math.abs(matrix.grandTotal - expectedTotal) < 0.01);
+  const sumOfMonthTotals = Object.values(matrix.totalsByMonth).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sumOfMonthTotals - matrix.grandTotal) < 0.01);
+});
+
+test('buildAccountantQoldiqSnapshot publishes sanitized gaznaDocs even when smetaInfo is null', async () => {
+  const { buildAccountantQoldiqSnapshot } = await import('./accountantSnapshot');
+  const { createDemoBudgetChangeDocs } = await import('./smetaDistribution');
+  const { DEFAULT_BOGCHALAR } = await import('./bogchalar');
+
+  const docs = createDemoBudgetChangeDocs();
+  docs[0].alreadyEntered = true;
+
+  const snap = buildAccountantQoldiqSnapshot(
+    null,
+    [],
+    DEFAULT_BOGCHALAR,
+    2026,
+    11,
+    {},
+    '2026-11-24T12:00:00.000Z',
+    undefined,
+    docs
+  );
+  assert.equal(snap.year, 2026);
+  assert.equal(snap.sheets.length, 0);
+  assert.ok(Array.isArray(snap.gaznaDocs));
+  assert.equal(snap.gaznaDocs!.length, docs.length);
+  assert.equal('alreadyEntered' in snap.gaznaDocs![0], false);
+  assert.equal(snap.gaznaDocs![0].enteredInRegistry, true);
+});
+
+test('extractEnteredRegistryMatches & parseMarkazBundleJson auto-detect Terilgan vs Terilmagan from UzASBO Smetalar reestri', async () => {
+  const { extractEnteredRegistryMatches } = await import('./smetaDistribution');
+  const { sanitizeGaznaDocsForAccountant, filterGaznaDocs, aggregateGaznaMatrix } = await import(
+    './gaznaViewHelpers'
+  );
+
+  // 1. Pasted TSV text straight from UzASBO Smetalar reestri screenshot
+  const pastedRegistry = [
+    "ID\tMoliya yili\tHujjat raqami\tSana\tSumma\tByudjet darajasi\tBo'lim kodi\tTashkilot ShG'H\tSmeta turi\tHolati\tG'azna holati\tG'azna sanasi\tYuqori turuvchi tashkilot\tKazna-Klient smeta ID si",
+    "3304984\t2026\t367\t21.10.2026\t0,00\t100022\t7091100\t100022860182067091100072035\tXujjatga o'zgartirish\tTo'langan\t\t21.10.2026\tBulung'ur tuman hokimligi\t301517331",
+    "3300630\t2026\t359\t29.09.2026\t0,00\t100022\t7091100\t100022860182067091100072035\tXujjatga o'zgartirish\tTo'langan\t\t29.09.2026\tBulung'ur tuman hokimligi\t301476678",
+  ].join('\n');
+
+  const knownDocs = [
+    { id: '301517331', treasBudgetId: '301517331' },
+    { id: '301573291', treasBudgetId: '301573291' },
+  ];
+  const fromPaste = extractEnteredRegistryMatches(pastedRegistry, knownDocs);
+  assert.equal(fromPaste.has('301517331'), true);
+  assert.equal(fromPaste.has('301476678'), true);
+  assert.equal(fromPaste.has('301573291'), false);
+  assert.equal(fromPaste.get('301517331')?.registryDocId, '3304984');
+  assert.equal(fromPaste.get('301517331')?.registryDocNumber, '367');
+
+  // 2. Markaz JSON bundle containing BudgetRegistery/GetList rows
+  const bundle = parseMarkazBundleJson({
+    type: 'uzasbo_markaz_bundle',
+    year: 2026,
+    treasBudgets: [
+      {
+        header: { id: 301517331, dateOn: '21.10.2026', totalSum: 1000000 },
+        detail: { tables: [{ itemOfExpenseCode: '4252110', october: 1000000 }] },
+      },
+      {
+        header: { id: 301573291, dateOn: '18.11.2026', totalSum: 2500000 },
+        detail: { tables: [{ itemOfExpenseCode: '4252110', november: 2500000 }] },
+      },
+    ],
+    budgetRegistery: {
+      rows: [
+        {
+          id: 3304984,
+          docNumber: '367',
+          statusName: "To'langan",
+          treasBudgetId: 301517331,
+        },
+      ],
+    },
+  });
+
+  assert.equal(bundle.hasRegistryMatch, true);
+  assert.equal(bundle.enteredRegistryCount, 1);
+  const enteredDoc = bundle.budgetDocs.find((d) => d.id === '301517331')!;
+  const pendingDoc = bundle.budgetDocs.find((d) => d.id === '301573291')!;
+  assert.equal(enteredDoc.alreadyEntered, true);
+  assert.equal(enteredDoc.registryDocId, '3304984');
+  assert.equal(enteredDoc.registryDocNumber, '367');
+  assert.equal(pendingDoc.alreadyEntered, false);
+
+  // 3. Sanitized view supports month + entryState filters accurately
+  const views = sanitizeGaznaDocsForAccountant(bundle.budgetDocs);
+  assert.equal(filterGaznaDocs(views, { entryState: 'entered' }).length, 1);
+  assert.equal(filterGaznaDocs(views, { entryState: 'pending' }).length, 1);
+  assert.equal(filterGaznaDocs(views, { month: 11 }).length, 1);
+  assert.equal(filterGaznaDocs(views, { month: 11 })[0].id, '301573291');
+  assert.equal(filterGaznaDocs(views, { month: 10, entryState: 'entered' }).length, 1);
+  assert.equal(filterGaznaDocs(views, { month: 11, entryState: 'entered' }).length, 0);
+
+  const novMatrix = aggregateGaznaMatrix(views, 'ALL', 11);
+  assert.equal(novMatrix.rows.length, 1);
+  assert.equal(novMatrix.totalsByMonth[11], 2500000);
+  assert.equal(novMatrix.rows[0].entries.length, 1);
+});
+
+
 
 
