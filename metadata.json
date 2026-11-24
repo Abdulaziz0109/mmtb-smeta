@@ -1,0 +1,6 @@
+{
+  "name": "MMTB Smeta — Bog'chalar Kassa va Smeta Hisobi",
+  "description": "32 ta bog'cha bo'yicha UzASBO to'lov hujjatlari, ish haqi so'rovnomalari va Forma №2 sverkasini avtomatlashtiruvchi smeta boshqaruv tizimi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
