@@ -1,5 +1,5 @@
 import { EXPENSE_CODE_LABELS } from './bogchalar';
-import { BudgetChangeDoc } from './smetaDistribution';
+import { BudgetChangeDoc, BudgetOrgAllocation } from './smetaDistribution';
 
 export interface GaznaDocLineView {
   sheet: string; // e.g. "42 52 110"
@@ -7,6 +7,7 @@ export interface GaznaDocLineView {
   title: string;
   monthlyDeltas: Record<number, number>; // 1..12
   annualTotal: number;
+  orgAllocations?: BudgetOrgAllocation[];
 }
 
 /**
@@ -114,12 +115,35 @@ export function sanitizeGaznaDocsForAccountant(docs: BudgetChangeDoc[]): GaznaDo
           sum = round2(sum + val);
         }
       }
+      const cleanOrgs: BudgetOrgAllocation[] = (Array.isArray(l.orgAllocations) ? l.orgAllocations : [])
+        .map((org) => {
+          const cleanOrgMonths: Record<number, number> = {};
+          let oSum = 0;
+          for (const [mStr, rawVal] of Object.entries(org.monthlyDeltas || {})) {
+            const m = Number(mStr);
+            const val = round2(Number(rawVal) || 0);
+            if (m >= 1 && m <= 12 && Math.abs(val) >= 0.005) {
+              cleanOrgMonths[m] = val;
+              oSum = round2(oSum + val);
+            }
+          }
+          return {
+            organization: String(org.organization || '').trim(),
+            ...(org.organizationId ? { organizationId: String(org.organizationId) } : {}),
+            ...(org.bogchaNum !== undefined ? { bogchaNum: org.bogchaNum } : {}),
+            monthlyDeltas: cleanOrgMonths,
+            annualTotal: Number.isFinite(org.annualTotal) ? round2(org.annualTotal) : oSum,
+          };
+        })
+        .filter((o) => o.organization.length > 0);
+
       return {
         sheet: String(l.sheet || ''),
         rawCode: String(l.rawCode || '').replace(/\D/g, ''),
         title: String(l.title || EXPENSE_CODE_LABELS[l.sheet] || '').trim(),
         monthlyDeltas: cleanMonths,
         annualTotal: Number.isFinite(l.annualTotal) ? round2(l.annualTotal) : sum,
+        ...(cleanOrgs.length > 0 ? { orgAllocations: cleanOrgs } : {}),
       };
     });
 
@@ -235,6 +259,12 @@ export function filterGaznaDocs(docs: GaznaDocView[], filter: GaznaDocFilter): G
     return doc.lines.some((line) => {
       if (line.sheet.toLowerCase().includes(q) || line.title.toLowerCase().includes(q)) return true;
       if (qDigits.length >= 2 && line.rawCode.includes(qDigits)) return true;
+      if (
+        Array.isArray(line.orgAllocations) &&
+        line.orgAllocations.some((o) => o.organization.toLowerCase().includes(q))
+      ) {
+        return true;
+      }
       return false;
     });
   });

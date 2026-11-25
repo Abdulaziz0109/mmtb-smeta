@@ -8,18 +8,20 @@ import {
   ChevronsUpDown,
   ClipboardCheck,
   Database,
+  Download,
   FileJson,
   RefreshCw,
   Search,
   Upload,
   X,
 } from 'lucide-react';
-import { EXPENSE_CODE_LABELS, MONTHS_UZ } from '../lib/bogchalar';
-import { formatMoney } from '../lib/smetaEngine';
+import { EXPENSE_CODE_LABELS, KindergartenInfo, MONTHS_UZ } from '../lib/bogchalar';
+import { formatMoney, SmetaWorkbookInfo } from '../lib/smetaEngine';
 import { AccountantAccountGroupOption } from '../lib/accountantSnapshot';
 import { copyTextToClipboard, formatMoneyForClipboard } from '../lib/copyMoney';
 import {
   extractEnteredRegistryMatches,
+  parseOrgNumberFromName,
   RegistryMatchInfo,
 } from '../lib/smetaDistribution';
 import {
@@ -28,7 +30,12 @@ import {
   filterGaznaDocs,
   GaznaDocView,
 } from '../lib/gaznaViewHelpers';
+import {
+  compareRegistryMttWithSmeta,
+  exportGaznaSmetaExcel,
+} from '../lib/gaznaExportAndCompare';
 import { AppRole } from './SmetaLedgerView';
+import { GaznaMttComparePanel } from './GaznaMttComparePanel';
 
 const SHORT_MONTHS = [
   'Yan',
@@ -50,6 +57,10 @@ interface GaznaSmetaViewProps {
   year: number;
   docs: GaznaDocView[];
   accountGroups?: AccountantAccountGroupOption[];
+  /** Economist-only loaded Excel Smeta workbook for automatic Reestr MTT comparison */
+  smetaInfo?: SmetaWorkbookInfo | null;
+  /** Economist-only kindergartens registry for automatic Reestr MTT comparison */
+  bogchalar?: KindergartenInfo[];
   onImportMarkazJson?: (file: File) => void;
   onToggleDocEntered?: (docId: string) => void;
   onApplyRegistryMatches?: (
@@ -77,6 +88,8 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   year,
   docs,
   accountGroups = [],
+  smetaInfo = null,
+  bogchalar = [],
   onImportMarkazJson,
   onToggleDocEntered,
   onApplyRegistryMatches,
@@ -87,7 +100,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const registryFileRef = useRef<HTMLInputElement>(null);
 
-  const [viewMode, setViewMode] = useState<'docs' | 'summary'>('docs');
+  const [viewMode, setViewMode] = useState<'docs' | 'summary' | 'compare'>('docs');
   const [accountFilter, setAccountFilter] = useState<string>('ALL');
   const [sheetFilter, setSheetFilter] = useState<string>('ALL');
   const [monthFilter, setMonthFilter] = useState<'ALL' | number>('ALL');
@@ -96,9 +109,12 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedDocId, setSelectedDocId] = useState<string>('');
   const [expandedDocIds, setExpandedDocIds] = useState<Set<string>>(() => new Set());
+  const [expandedLineOrgs, setExpandedLineOrgs] = useState<Set<string>>(() => new Set());
   const [expandedSheets, setExpandedSheets] = useState<Set<string>>(() => new Set());
   const [copiedCellKey, setCopiedCellKey] = useState<string | null>(null);
   const [copiedTextToast, setCopiedTextToast] = useState<string | null>(null);
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
+  const [exportToast, setExportToast] = useState<string | null>(null);
   const [showRegistryDrawer, setShowRegistryDrawer] = useState<boolean>(false);
   const [registryInputText, setRegistryInputText] = useState<string>('');
   const [markUnmatchedPending, setMarkUnmatchedPending] = useState<boolean>(true);
@@ -218,6 +234,19 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
     [filteredDocs, sheetFilter, monthFilter]
   );
 
+  // Economist-only automatic comparison of UzASBO Smetalar reestri MTT breakdown vs loaded Excel Smeta
+  const mttComparison = useMemo(() => {
+    if (role !== 'economist') return null;
+    return compareRegistryMttWithSmeta(filteredDocs, smetaInfo, bogchalar, {
+      sheetFilter,
+      monthFilter,
+    });
+  }, [role, filteredDocs, smetaInfo, bogchalar, sheetFilter, monthFilter]);
+
+  // Safety guard: never allow Accountant into the Economist-only compare view
+  const effectiveViewMode: 'docs' | 'summary' | 'compare' =
+    role !== 'economist' && viewMode === 'compare' ? 'docs' : viewMode;
+
   const filteredDocsTotalSum = useMemo(() => {
     if (monthFilter !== 'ALL') {
       return aggregated.totalsByMonth[monthFilter] ?? 0;
@@ -239,6 +268,38 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
       const next = new Set(prev);
       if (next.has(docId)) next.delete(docId);
       else next.add(docId);
+      return next;
+    });
+  };
+
+  const toggleLineOrgs = (lineKey: string) => {
+    setExpandedLineOrgs((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineKey)) next.delete(lineKey);
+      else next.add(lineKey);
+      return next;
+    });
+  };
+
+  const selectedDocOrgKeys = useMemo(() => {
+    if (!selectedDoc) return [] as string[];
+    return visibleSelectedLines
+      .filter((l) => (l.orgAllocations?.length ?? 0) > 0)
+      .map((l) => `${selectedDoc.id}:${l.sheet}`);
+  }, [selectedDoc, visibleSelectedLines]);
+
+  const allSelectedOrgsExpanded =
+    selectedDocOrgKeys.length > 0 && selectedDocOrgKeys.every((k) => expandedLineOrgs.has(k));
+
+  const toggleAllSelectedOrgs = () => {
+    if (selectedDocOrgKeys.length === 0) return;
+    setExpandedLineOrgs((prev) => {
+      const next = new Set(prev);
+      if (allSelectedOrgsExpanded) {
+        for (const k of selectedDocOrgKeys) next.delete(k);
+      } else {
+        for (const k of selectedDocOrgKeys) next.add(k);
+      }
       return next;
     });
   };
@@ -283,6 +344,94 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
     }, 1800);
   };
 
+  const handleExportExcel = async (targetDocs: GaznaDocView[], singleDocMode = false) => {
+    if (exportingExcel || targetDocs.length === 0) return;
+    setExportingExcel(true);
+    try {
+      const bytes = await exportGaznaSmetaExcel({
+        year,
+        docs: targetDocs,
+        sheetFilter,
+        monthFilter,
+        comparison: !singleDocMode && role === 'economist' ? mttComparison : null,
+        singleDocMode,
+      });
+      const blob = new Blob([bytes as unknown as BlobPart], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const refSlug =
+        singleDocMode && targetDocs[0]
+          ? String(targetDocs[0].treasBudgetId || targetDocs[0].docNumber || targetDocs[0].id).replace(
+              /[^a-zA-Z0-9_-]/g,
+              ''
+            )
+          : '';
+      const fileName = singleDocMode
+        ? `Gazna_hujjat_${refSlug || 'detail'}_${year}.xlsx`
+        : `Gazna_smetalari_MTT_${year}.xlsx`;
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportToast(fileName);
+      window.setTimeout(() => {
+        setExportToast((prev) => (prev === fileName ? null : prev));
+      }, 2600);
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  /**
+   * For Economist role when Smeta is loaded, looks up whether a specific MTT row
+   * inside a modda matches or differs from the Excel Smeta across its non-zero months.
+   */
+  const getOrgInlineSmetaBadge = (
+    sheet: string,
+    orgName: string,
+    bogchaNum: number | null | undefined,
+    monthlyDeltas: Record<number, number>
+  ): { kind: 'matched' | 'diff'; label: string; title: string } | null => {
+    if (role !== 'economist' || !mttComparison?.hasSmeta) return null;
+    const num =
+      typeof bogchaNum === 'number' && Number.isFinite(bogchaNum)
+        ? bogchaNum
+        : parseOrgNumberFromName(orgName);
+    if (num === null) return null;
+
+    let diffSum = 0;
+    let hasAnyDiff = false;
+    let checkedMonths = 0;
+    for (const [mStr, val] of Object.entries(monthlyDeltas || {})) {
+      const m = Number(mStr);
+      if (m < 1 || m > 12 || Math.abs(val) < 0.005) continue;
+      const cmpRow = mttComparison.byKey[`${sheet}|${num}|${m}`];
+      if (!cmpRow) continue;
+      checkedMonths++;
+      if (cmpRow.status !== 'matched') {
+        hasAnyDiff = true;
+        diffSum = Math.round((diffSum + cmpRow.diff) * 100) / 100;
+      }
+    }
+    if (checkedMonths === 0) return null;
+    if (!hasAnyDiff) {
+      return {
+        kind: 'matched',
+        label: 'Smetada mos',
+        title: 'Reestrdagi summa Excel Smeta bilan to‘liq mos',
+      };
+    }
+    return {
+      kind: 'diff',
+      label: `Farq: ${formatSignedMoney(diffSum)}`,
+      title: 'Excel Smeta bilan farq aniqlandi — batafsil ko‘rish uchun bosing',
+    };
+  };
+
   const renderMoneyCell = (cellKey: string, val: number, bold = false) => {
     const hasVal = Math.abs(val) >= 0.005;
     if (!hasVal) {
@@ -308,7 +457,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3.5">
       {role === 'economist' && onImportMarkazJson && (
         <input
           ref={fileInputRef}
@@ -325,56 +474,84 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
       )}
 
       {/* Top Section Header & Mode Switcher */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-lg font-semibold text-slate-900">
+      <section className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="space-y-0.5 min-w-[210px] flex-1">
+          <h1 className="text-[14.5px] font-semibold text-[#0B1B34] tracking-tight whitespace-nowrap">
             G‘azna-klient smeta o‘zgarishlari ({year}-yil)
           </h1>
-          <p className="text-xs text-slate-500">
-            UzASBO «G‘azna smetalari» hujjatlari va har bir hujjatning 12 oylik xarajat moddalari jadvali
-            <span aria-hidden="true"> · </span>
-            Istalgan summani bosib nusxalashingiz mumkin
-          </p>
+          {exportToast ? (
+            <p className="text-[11.5px] font-medium text-emerald-700 font-mono truncate">
+              Excel yuklandi: {exportToast}
+            </p>
+          ) : copiedTextToast ? (
+            <p className="text-[11.5px] font-medium text-emerald-700 font-mono tabular-nums truncate">
+              Nusxalandi: {copiedTextToast}
+            </p>
+          ) : (
+            <p className="text-[11.5px] text-slate-500 truncate">
+              UzASBO «G‘azna smetalari» hujjatlari va 12 oylik xarajat moddalari · Istalgan summani bosib nusxalang
+            </p>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {copiedTextToast && (
-            <span className="text-xs font-medium text-teal-700 font-mono tabular-nums whitespace-nowrap">
-              Nusxalandi: {copiedTextToast}
-            </span>
-          )}
-
+        <div className="flex flex-wrap items-center gap-2">
           <div
-            className="inline-flex items-center p-1 bg-slate-100 rounded-lg"
+            className="inline-flex items-center p-0.5 bg-[#F1F4F9] border border-[#DCE3EE] rounded-md"
             role="tablist"
             aria-label="Ko‘rinish rejimi"
           >
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'docs'}
+              aria-selected={effectiveViewMode === 'docs'}
               onClick={() => setViewMode('docs')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'docs'
-                  ? 'bg-white text-slate-900 shadow-xs'
+              className={`px-2 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                effectiveViewMode === 'docs'
+                  ? 'bg-[#0F294A] text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Hujjatlar ro‘yxati
+              Hujjatlar
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'summary'}
+              aria-selected={effectiveViewMode === 'summary'}
               onClick={() => setViewMode('summary')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                viewMode === 'summary'
-                  ? 'bg-white text-slate-900 shadow-xs'
+              className={`px-2 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                effectiveViewMode === 'summary'
+                  ? 'bg-[#0F294A] text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Modda kesimida (Yig‘ma)
+              Modda yig‘ma
             </button>
+            {role === 'economist' && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveViewMode === 'compare'}
+                onClick={() => setViewMode('compare')}
+                className={`inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                  effectiveViewMode === 'compare'
+                    ? 'bg-[#0F294A] text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <span>Smeta solishtirish</span>
+                {mttComparison && mttComparison.hasSmeta && mttComparison.mismatchCount > 0 && (
+                  <span
+                    className={`font-mono text-[10px] font-semibold px-1 rounded ${
+                      effectiveViewMode === 'compare'
+                        ? 'bg-red-500 text-white'
+                        : 'bg-red-100 text-red-700'
+                    }`}
+                  >
+                    {mttComparison.mismatchCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
 
           {role === 'economist' && onApplyRegistryMatches && docs.length > 0 && (
@@ -382,13 +559,13 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               type="button"
               onClick={() => setShowRegistryDrawer((prev) => !prev)}
               aria-expanded={showRegistryDrawer}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
                 showRegistryDrawer
-                  ? 'text-teal-900 bg-teal-50 border-teal-300'
-                  : 'text-slate-700 bg-white hover:bg-slate-50 border-slate-200'
+                  ? 'text-[#0B1B34] bg-[#EEF4FF] border-[#93B4E8]'
+                  : 'text-[#0B1B34] bg-white hover:bg-[#F4F6FA] border-[#DCE3EE]'
               }`}
             >
-              <ClipboardCheck className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+              <ClipboardCheck className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
               <span>Reestrdan tekshirish</span>
             </button>
           )}
@@ -397,7 +574,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileJson className="w-3.5 h-3.5 shrink-0" />
               <span>Markaz JSON yuklash</span>
@@ -544,7 +721,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer"
               >
                 <FileJson className="w-3.5 h-3.5" />
                 <span>Markaz JSON yuklash</span>
@@ -554,9 +731,9 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               <button
                 type="button"
                 onClick={onLoadDemo}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-[#F4F6FA] border border-[#DCE3EE] rounded-md transition-colors cursor-pointer"
               >
-                <Database className="w-3.5 h-3.5 text-teal-700" />
+                <Database className="w-3.5 h-3.5 text-[#0F294A]" />
                 <span>Namuna bilan sinash</span>
               </button>
             )}
@@ -564,30 +741,30 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
         </section>
       ) : (
         <>
-          {/* Single-row Filter Bar */}
+          {/* Guaranteed Single-Row Compact Filter Bar on Laptop (1280px+) */}
           <section
             aria-label="G‘azna hujjatlarini filtrlash"
-            className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            className="bg-white border border-[#DCE3EE] rounded-lg px-3 py-2 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2"
           >
-            <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
-              <div className="relative flex-1 min-w-[210px] max-w-sm">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 flex-1 min-w-0">
+              <div className="relative flex-1 min-w-[140px] max-w-[210px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
-                  aria-label="Hujjat yoki modda bo‘yicha qidirish"
-                  placeholder="ID, G‘azna ID, sana yoki modda (42 21)..."
+                  aria-label="Hujjat, modda yoki MTT bo‘yicha qidirish"
+                  placeholder="ID, modda, MTT..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-8 pr-8 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-teal-600"
+                  className="w-full pl-7 pr-6 py-1.5 text-[11.5px] bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-[#0F294A]"
                 />
                 {searchQuery && (
                   <button
                     type="button"
                     aria-label="Qidiruvni tozalash"
                     onClick={() => setSearchQuery('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3" />
                   </button>
                 )}
               </div>
@@ -597,9 +774,9 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                   aria-label="Hisob raqam bo‘yicha filtr"
                   value={accountFilter}
                   onChange={(e) => setAccountFilter(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                  className="px-2 py-1.5 text-[11.5px] font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 max-w-[148px] focus:outline-none focus:bg-white focus:border-[#0F294A] cursor-pointer"
                 >
-                  <option value="ALL">Barcha hisob raqamlar</option>
+                  <option value="ALL">Barcha X/R</option>
                   {accountOptions.map((acc) => (
                     <option key={acc.code} value={acc.code}>
                       {acc.label}
@@ -613,9 +790,9 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                   aria-label="Xarajat moddasi bo‘yicha filtr"
                   value={sheetFilter}
                   onChange={(e) => setSheetFilter(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 max-w-[240px] focus:outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                  className="px-2 py-1.5 text-[11.5px] font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 max-w-[165px] focus:outline-none focus:bg-white focus:border-[#0F294A] cursor-pointer"
                 >
-                  <option value="ALL">Barcha moddalar ({expenseOptions.length})</option>
+                  <option value="ALL">Moddalar ({expenseOptions.length})</option>
                   {expenseOptions.map((opt) => (
                     <option key={opt.sheet} value={opt.sheet}>
                       {opt.sheet}
@@ -631,7 +808,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                 onChange={(e) =>
                   setMonthFilter(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
                 }
-                className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                className="px-2 py-1.5 text-[11.5px] font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 focus:outline-none focus:bg-white focus:border-[#0F294A] cursor-pointer"
               >
                 <option value="ALL">Barcha oylar</option>
                 {MONTHS_UZ.map((mName, idx) => (
@@ -647,9 +824,9 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                 onChange={(e) =>
                   setEntryStateFilter(e.target.value as 'ALL' | 'entered' | 'pending')
                 }
-                className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                className="px-2 py-1.5 text-[11.5px] font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 focus:outline-none focus:bg-white focus:border-[#0F294A] cursor-pointer"
               >
-                <option value="ALL">Barcha holatlar ({docs.length})</option>
+                <option value="ALL">Holatlar ({docs.length})</option>
                 <option value="entered">Terilgan ({entryCounts.entered})</option>
                 <option value="pending">Terilmagan ({entryCounts.pending})</option>
               </select>
@@ -659,7 +836,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                   aria-label="Hujjat turi bo‘yicha filtr"
                   value={typeFilter}
                   onChange={(e) => setTypeFilter(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                  className="px-2 py-1.5 text-[11.5px] font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 max-w-[130px] focus:outline-none focus:bg-white focus:border-[#0F294A] cursor-pointer"
                 >
                   <option value="ALL">Barcha turlar</option>
                   {budgetTypeOptions.map((t) => (
@@ -671,9 +848,9 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 whitespace-nowrap">
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {filteredDocs.length} ta hujjat
+            <div className="flex items-center gap-1.5 text-[11.5px] text-slate-500 whitespace-nowrap shrink-0">
+              <span className="font-mono font-semibold text-[#0B1B34] tabular-nums">
+                {filteredDocs.length} ta
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-emerald-700">
@@ -685,7 +862,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                {monthFilter !== 'ALL' ? `${SHORT_MONTHS[monthFilter - 1]} jami:` : 'Jami:'}{' '}
+                {monthFilter !== 'ALL' ? `${SHORT_MONTHS[monthFilter - 1]}:` : 'Jami:'}{' '}
                 <span className={`font-mono font-semibold tabular-nums ${moneyToneClass(filteredDocsTotalSum)}`}>
                   {formatSignedMoney(filteredDocsTotalSum)}
                 </span>
@@ -713,64 +890,84 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                 Barcha filtrlarni tozalash
               </button>
             </section>
-          ) : viewMode === 'docs' ? (
+          ) : effectiveViewMode === 'compare' && role === 'economist' && mttComparison ? (
+            <GaznaMttComparePanel
+              year={year}
+              comparison={mttComparison}
+              exporting={exportingExcel}
+              onExportExcel={() => void handleExportExcel(filteredDocs, false)}
+              onOpenDistribution={onOpenDistribution}
+              renderMoneyCell={renderMoneyCell}
+            />
+          ) : effectiveViewMode === 'docs' ? (
             <>
-              {/* 1. UzASBO-Style G'azna Smetalari Register Table (expandable inline by expense code) */}
-              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              {/* 1. UzASBO-Style G'azna Smetalari Register Table (dense 1280px laptop-fit columns) */}
+              <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[#DCE3EE] bg-[#F7F9FC] flex flex-wrap items-center justify-between gap-2.5">
                   <div className="space-y-0.5">
-                    <h2 className="text-sm font-semibold text-slate-900">
+                    <h2 className="text-[13.5px] font-semibold text-[#0B1B34]">
                       G‘azna smetalari ro‘yxati (UzASBO)
                     </h2>
                     <p className="text-[11px] text-slate-500">
-                      Har bir hujjatni qator ichida xarajat moddasi kesimida yoyishingiz yoki pastda to‘liq ko‘rishingiz mumkin
+                      Hujjatni qator ichida xarajat moddasi va MTT kesimida yoyishingiz yoki pastda to‘liq ko‘rishingiz mumkin
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={toggleAllDocsExpanded}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    {allDocsExpanded ? (
-                      <>
-                        <ChevronsDownUp className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                        <span>Barchasini yig‘ish</span>
-                      </>
-                    ) : (
-                      <>
-                        <ChevronsUpDown className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                        <span>Moddalar bo‘yicha yoyish</span>
-                      </>
-                    )}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={exportingExcel || filteredDocs.length === 0}
+                      onClick={() => void handleExportExcel(filteredDocs, false)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-white hover:bg-emerald-50 disabled:opacity-50 border border-emerald-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      <span>{exportingExcel ? 'Tayyorlanmoqda...' : 'Excel (.xlsx)'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleAllDocsExpanded}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0B1B34] bg-white hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {allDocsExpanded ? (
+                        <>
+                          <ChevronsDownUp className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                          <span>Barchasini yig‘ish</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronsUpDown className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                          <span>Moddalar bo‘yicha yoyish</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                 <div
                   className={`overflow-x-auto ${
-                    expandedDocIds.size > 0 ? '' : 'max-h-[340px] overflow-y-auto'
+                    expandedDocIds.size > 0 ? '' : 'max-h-[380px] overflow-y-auto'
                   }`}
                 >
                   <table className="w-full text-left border-collapse">
-                    <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
-                      <tr className="text-[11px] font-semibold text-slate-600">
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">ID</th>
-                        <th className="py-2.5 px-2 whitespace-nowrap">№</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">Sana</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap hidden xl:table-cell">Tasdiqlangan</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">Hujjat turi</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">G‘azna ID</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">Hisob raqam</th>
-                        <th className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                    <thead className="sticky top-0 z-10 bg-[#F4F6FA] border-b border-[#D5DDE8]">
+                      <tr className="text-[11px] font-semibold text-[#334155]">
+                        <th className="py-2 px-2 whitespace-nowrap">ID</th>
+                        <th className="py-2 px-1.5 whitespace-nowrap">№</th>
+                        <th className="py-2 px-2 whitespace-nowrap">Sana</th>
+                        <th className="py-2 px-2 whitespace-nowrap hidden 2xl:table-cell">Tasdiqlangan</th>
+                        <th className="py-2 px-2 whitespace-nowrap">Hujjat turi</th>
+                        <th className="py-2 px-2 whitespace-nowrap">G‘azna ID</th>
+                        <th className="py-2 px-2 whitespace-nowrap">Hisob raqam</th>
+                        <th className="py-2 px-2 text-right whitespace-nowrap">
                           {monthFilter !== 'ALL'
                             ? `${SHORT_MONTHS[monthFilter - 1]} summa`
                             : 'Jami summa'}
                         </th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">Holati</th>
-                        <th className="py-2.5 px-2.5 whitespace-nowrap">Reestrda</th>
-                        <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Moddalar</th>
+                        <th className="py-2 px-2 whitespace-nowrap">Holati</th>
+                        <th className="py-2 px-2 whitespace-nowrap">Reestrda</th>
+                        <th className="py-2 px-2 text-right whitespace-nowrap">Moddalar</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs">
+                    <tbody className="divide-y divide-[#EDF1F7] text-[11.5px]">
                       {filteredDocs.map((doc) => {
                         const isSelected = selectedDoc?.id === doc.id;
                         const isExpanded = expandedDocIds.has(doc.id);
@@ -810,7 +1007,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                         const moddaListHint = docVisibleLines.map((l) => l.sheet).join(', ');
                         const registryLabel = doc.enteredInRegistry
                           ? doc.registryDocNumber
-                            ? `Terilgan (№ ${doc.registryDocNumber})`
+                            ? `Terilgan (№${doc.registryDocNumber})`
                             : 'Terilgan'
                           : 'Terilmagan';
                         return (
@@ -820,12 +1017,12 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                               aria-selected={isSelected}
                               className={`transition-colors cursor-pointer ${
                                 isSelected
-                                  ? 'bg-teal-50 text-slate-900'
-                                  : 'hover:bg-slate-50 text-slate-700'
+                                  ? 'bg-[#EEF4FF] text-[#0B1B34]'
+                                  : 'hover:bg-[#F7F9FC] text-slate-700'
                               }`}
                             >
-                              <td className="py-2.5 px-2.5 font-mono whitespace-nowrap">
-                                <span className="inline-flex items-center gap-1.5">
+                              <td className="py-2 px-2 font-mono whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
                                     aria-expanded={isExpanded}
@@ -837,55 +1034,55 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                                       setSelectedDocId(doc.id);
                                       toggleDocExpanded(doc.id);
                                     }}
-                                    className="p-0.5 -ml-1 rounded text-slate-500 hover:text-teal-800 hover:bg-teal-100/70 transition-colors cursor-pointer"
+                                    className="p-0.5 -ml-0.5 rounded text-slate-500 hover:text-[#0B1B34] hover:bg-[#DCE7F9] transition-colors cursor-pointer"
                                   >
                                     {isExpanded ? (
-                                      <ChevronDown className="w-3.5 h-3.5 text-teal-700" />
+                                      <ChevronDown className="w-3.5 h-3.5 text-[#0F294A]" />
                                     ) : (
                                       <ChevronRight className="w-3.5 h-3.5" />
                                     )}
                                   </button>
                                   <span
                                     className={
-                                      isSelected ? 'font-semibold text-teal-900' : 'text-slate-600'
+                                      isSelected ? 'font-semibold text-[#0B1B34]' : 'text-slate-600'
                                     }
                                   >
                                     {doc.id}
                                   </span>
                                 </span>
                               </td>
-                              <td className="py-2.5 px-2 font-mono font-medium text-slate-900 whitespace-nowrap">
+                              <td className="py-2 px-1.5 font-mono font-medium text-slate-900 whitespace-nowrap max-w-[78px] truncate" title={doc.docNumber || ''}>
                                 {doc.docNumber || '—'}
                               </td>
-                              <td className="py-2.5 px-2.5 font-mono tabular-nums whitespace-nowrap">
+                              <td className="py-2 px-2 font-mono tabular-nums whitespace-nowrap">
                                 {doc.docOn || '—'}
                               </td>
-                              <td className="py-2.5 px-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap hidden xl:table-cell">
+                              <td className="py-2 px-2 font-mono tabular-nums text-slate-500 whitespace-nowrap hidden 2xl:table-cell">
                                 {doc.signDate || '—'}
                               </td>
-                              <td className="py-2.5 px-2.5 font-medium text-slate-800 whitespace-nowrap">
+                              <td className="py-2 px-2 font-medium text-slate-800 whitespace-nowrap max-w-[116px] truncate" title={doc.budgetType}>
                                 {doc.budgetType}
                               </td>
-                              <td className="py-2.5 px-2.5 font-mono font-semibold text-teal-800 whitespace-nowrap">
+                              <td className="py-2 px-2 font-mono font-semibold text-[#0F294A] whitespace-nowrap">
                                 {doc.treasBudgetId || '—'}
                               </td>
                               <td
-                                className="py-2.5 px-2.5 font-mono text-[11px] text-slate-600 whitespace-nowrap"
+                                className="py-2 px-2 font-mono text-[11px] text-slate-600 whitespace-nowrap"
                                 title={doc.settlementAccount}
                               >
                                 {doc.settlementAccount
-                                  ? doc.settlementAccount.length > 16
-                                    ? `${doc.settlementAccount.slice(0, 6)}…${doc.settlementAccount.slice(-6)}`
+                                  ? doc.settlementAccount.length > 10
+                                    ? `…${doc.settlementAccount.slice(-6)}`
                                     : doc.settlementAccount
                                   : '—'}
                               </td>
-                              <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              <td className="py-2 px-2 text-right whitespace-nowrap">
                                 {renderMoneyCell(`docsum:${doc.id}`, displayDocSum, true)}
                               </td>
-                              <td className={`py-2.5 px-2.5 font-medium whitespace-nowrap ${statusTone}`}>
+                              <td className={`py-2 px-2 font-medium whitespace-nowrap max-w-[132px] truncate ${statusTone}`} title={doc.status || ''}>
                                 {doc.status || '—'}
                               </td>
-                              <td className="py-2.5 px-2.5 whitespace-nowrap">
+                              <td className="py-2 px-2 whitespace-nowrap">
                                 {role === 'economist' && onToggleDocEntered ? (
                                   <button
                                     type="button"
@@ -925,7 +1122,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                                   </span>
                                 )}
                               </td>
-                              <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              <td className="py-2 px-2 text-right whitespace-nowrap">
                                 <button
                                   type="button"
                                   title={moddaListHint || 'Xarajat moddalarini yoyish'}
@@ -934,7 +1131,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                                     setSelectedDocId(doc.id);
                                     toggleDocExpanded(doc.id);
                                   }}
-                                  className="inline-flex items-center gap-1 font-mono tabular-nums text-teal-800 hover:underline cursor-pointer"
+                                  className="inline-flex items-center gap-0.5 font-mono tabular-nums text-[#0F294A] hover:underline cursor-pointer"
                                 >
                                   <span>{docVisibleLines.length} ta</span>
                                   {isExpanded ? (
@@ -987,41 +1184,159 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                                             </tr>
                                           </thead>
                                           <tbody className="divide-y divide-slate-100 text-[11px]">
-                                            {docVisibleLines.map((line) => (
-                                              <tr key={line.sheet} className="hover:bg-slate-50/70">
-                                                <td className="py-2 px-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200">
-                                                  {line.sheet}
-                                                </td>
-                                                <td className="py-2 px-2.5 text-slate-700 border-r border-slate-200">
-                                                  {line.title || EXPENSE_CODE_LABELS[line.sheet] || '—'}
-                                                </td>
-                                                <td className="py-2 px-2 text-right whitespace-nowrap border-r border-slate-200 bg-slate-50/50">
-                                                  {renderMoneyCell(
-                                                    `inline:${doc.id}:${line.sheet}:annual`,
-                                                    line.annualTotal,
-                                                    true
-                                                  )}
-                                                </td>
-                                                {SHORT_MONTHS.map((_, idx) => {
-                                                  const m = idx + 1;
-                                                  const isFocusedMonth = monthFilter === m;
-                                                  return (
-                                                    <td
-                                                      key={m}
-                                                      className={`py-2 px-2 text-right whitespace-nowrap ${
-                                                        isFocusedMonth ? 'bg-teal-50/70' : ''
-                                                      }`}
-                                                    >
-                                                      {renderMoneyCell(
-                                                        `inline:${doc.id}:${line.sheet}:${m}`,
-                                                        line.monthlyDeltas[m] ?? 0,
-                                                        isFocusedMonth
+                                            {docVisibleLines.map((line) => {
+                                              const lineOrgKey = `${doc.id}:${line.sheet}`;
+                                              const orgs = line.orgAllocations ?? [];
+                                              const hasOrgs = orgs.length > 0;
+                                              const isOrgOpen = hasOrgs && expandedLineOrgs.has(lineOrgKey);
+                                              return (
+                                                <React.Fragment key={line.sheet}>
+                                                  <tr
+                                                    onClick={
+                                                      hasOrgs
+                                                        ? () => toggleLineOrgs(lineOrgKey)
+                                                        : undefined
+                                                    }
+                                                    className={`transition-colors ${
+                                                      hasOrgs ? 'cursor-pointer' : ''
+                                                    } ${
+                                                      isOrgOpen
+                                                        ? 'bg-teal-50/60'
+                                                        : 'hover:bg-slate-50/70'
+                                                    }`}
+                                                  >
+                                                    <td className="py-2 px-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200">
+                                                      <span className="inline-flex items-center gap-1">
+                                                        {hasOrgs ? (
+                                                          <button
+                                                            type="button"
+                                                            aria-expanded={isOrgOpen}
+                                                            aria-label={`${doc.treasBudgetId || doc.id} — ${line.sheet} moddasi MTT kesimini ${
+                                                              isOrgOpen ? 'yig‘ish' : 'yoyish'
+                                                            }`}
+                                                            onClick={(e) => {
+                                                              e.stopPropagation();
+                                                              toggleLineOrgs(lineOrgKey);
+                                                            }}
+                                                            className="p-0.5 -ml-1 rounded text-slate-500 hover:text-teal-800 hover:bg-teal-100/70 cursor-pointer"
+                                                          >
+                                                            {isOrgOpen ? (
+                                                              <ChevronDown className="w-3 h-3 text-teal-700" />
+                                                            ) : (
+                                                              <ChevronRight className="w-3 h-3" />
+                                                            )}
+                                                          </button>
+                                                        ) : (
+                                                          <span className="w-3 inline-block shrink-0" aria-hidden="true" />
+                                                        )}
+                                                        <span>{line.sheet}</span>
+                                                      </span>
+                                                    </td>
+                                                    <td className="py-2 px-2.5 text-slate-700 border-r border-slate-200">
+                                                      <span>{line.title || EXPENSE_CODE_LABELS[line.sheet] || '—'}</span>
+                                                      {hasOrgs && (
+                                                        <span className="ml-1.5 font-mono text-[10px] text-teal-700">
+                                                          ({orgs.length} MTT)
+                                                        </span>
                                                       )}
                                                     </td>
-                                                  );
-                                                })}
-                                              </tr>
-                                            ))}
+                                                    <td className="py-2 px-2 text-right whitespace-nowrap border-r border-slate-200 bg-slate-50/50">
+                                                      {renderMoneyCell(
+                                                        `inline:${doc.id}:${line.sheet}:annual`,
+                                                        line.annualTotal,
+                                                        true
+                                                      )}
+                                                    </td>
+                                                    {SHORT_MONTHS.map((_, idx) => {
+                                                      const m = idx + 1;
+                                                      const isFocusedMonth = monthFilter === m;
+                                                      return (
+                                                        <td
+                                                          key={m}
+                                                          className={`py-2 px-2 text-right whitespace-nowrap ${
+                                                            isFocusedMonth ? 'bg-teal-50/70' : ''
+                                                          }`}
+                                                        >
+                                                          {renderMoneyCell(
+                                                            `inline:${doc.id}:${line.sheet}:${m}`,
+                                                            line.monthlyDeltas[m] ?? 0,
+                                                            isFocusedMonth
+                                                          )}
+                                                        </td>
+                                                      );
+                                                    })}
+                                                  </tr>
+
+                                                  {isOrgOpen &&
+                                                    orgs.map((org, orgIdx) => {
+                                                      const smetaBadge = getOrgInlineSmetaBadge(
+                                                        line.sheet,
+                                                        org.organization,
+                                                        org.bogchaNum,
+                                                        org.monthlyDeltas
+                                                      );
+                                                      return (
+                                                        <tr
+                                                          key={`${lineOrgKey}:org:${orgIdx}`}
+                                                          className={`text-[11px] ${
+                                                            smetaBadge?.kind === 'diff'
+                                                              ? 'bg-red-50/45 hover:bg-red-50/75'
+                                                              : 'bg-slate-50/90 hover:bg-slate-100/70'
+                                                          }`}
+                                                        >
+                                                          <td className="py-1.5 px-2.5 pl-7 font-mono text-[10px] text-slate-400 whitespace-nowrap border-r border-slate-200">
+                                                            MTT
+                                                          </td>
+                                                          <td className="py-1.5 px-2.5 font-medium text-slate-800 border-r border-slate-200">
+                                                            <span>{org.organization}</span>
+                                                            {smetaBadge && (
+                                                              <button
+                                                                type="button"
+                                                                title={smetaBadge.title}
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  setViewMode('compare');
+                                                                }}
+                                                                className={`ml-2 font-mono text-[10px] font-semibold hover:underline cursor-pointer ${
+                                                                  smetaBadge.kind === 'diff'
+                                                                    ? 'text-red-700'
+                                                                    : 'text-emerald-700'
+                                                                }`}
+                                                              >
+                                                                [{smetaBadge.label}]
+                                                              </button>
+                                                            )}
+                                                          </td>
+                                                          <td className="py-1.5 px-2 text-right whitespace-nowrap border-r border-slate-200 bg-slate-100/40">
+                                                            {renderMoneyCell(
+                                                              `inline-org:${doc.id}:${line.sheet}:${orgIdx}:annual`,
+                                                              org.annualTotal
+                                                            )}
+                                                          </td>
+                                                        {SHORT_MONTHS.map((_, idx) => {
+                                                          const m = idx + 1;
+                                                          const isFocusedMonth = monthFilter === m;
+                                                          return (
+                                                            <td
+                                                              key={m}
+                                                              className={`py-1.5 px-2 text-right whitespace-nowrap ${
+                                                                isFocusedMonth ? 'bg-teal-50/70' : ''
+                                                              }`}
+                                                            >
+                                                              {renderMoneyCell(
+                                                                `inline-org:${doc.id}:${line.sheet}:${orgIdx}:${m}`,
+                                                                org.monthlyDeltas[m] ?? 0,
+                                                                isFocusedMonth
+                                                              )}
+                                                            </td>
+                                                          );
+                                                        })}
+                                                        </tr>
+                                                      );
+                                                    })}
+                                                </React.Fragment>
+                                              );
+                                            })}
                                           </tbody>
                                         </table>
                                       </div>
@@ -1040,12 +1355,12 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
 
               {/* 2. Selected Document UzASBO 12-Month Matrix (TreasBudget/Get/{id}) */}
               {selectedDoc && (
-                <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 bg-slate-50/60">
+                <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-[#DCE3EE] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 bg-[#F7F9FC]">
                     <div className="space-y-0.5 min-w-0">
-                      <h2 className="text-sm font-semibold text-slate-900">
+                      <h2 className="text-[13.5px] font-semibold text-[#0B1B34]">
                         Hujjat tafsiloti: G‘azna ID{' '}
-                        <span className="font-mono text-teal-800">
+                        <span className="font-mono text-[#0F294A]">
                           {selectedDoc.treasBudgetId || selectedDoc.docNumber || selectedDoc.id}
                         </span>
                       </h2>
@@ -1092,16 +1407,48 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                       </div>
                     </div>
 
-                    {role === 'economist' && onOpenDistribution && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={onOpenDistribution}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-white hover:bg-teal-50 border border-teal-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        disabled={exportingExcel}
+                        onClick={() => void handleExportExcel([selectedDoc], true)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-white hover:bg-emerald-50 disabled:opacity-50 border border-emerald-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                       >
-                        <span>32 MTT taqsimotiga o‘tish</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
+                        <Download className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span>Hujjatni Excel (.xlsx)</span>
                       </button>
-                    )}
+
+                      {selectedDocOrgKeys.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={toggleAllSelectedOrgs}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0B1B34] bg-white hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {allSelectedOrgsExpanded ? (
+                            <>
+                              <ChevronsDownUp className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                              <span>MTT kesimini yig‘ish</span>
+                            </>
+                          ) : (
+                            <>
+                              <ChevronsUpDown className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                              <span>MTT kesimini yoyish</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      {role === 'economist' && onOpenDistribution && (
+                        <button
+                          type="button"
+                          onClick={onOpenDistribution}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0F294A] bg-white hover:bg-[#EEF4FF] border border-[#BFD0E8] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <span>32 MTT taqsimotiga o‘tish</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {visibleSelectedLines.length === 0 ? (
@@ -1138,42 +1485,156 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-xs">
-                          {visibleSelectedLines.map((line) => (
-                            <tr key={line.sheet} className="hover:bg-slate-50/70">
-                              <td className="py-2.5 px-3.5 sticky left-0 z-10 bg-white font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200">
-                                {line.sheet}
-                              </td>
-                              <td className="py-2.5 px-3.5 text-slate-700 border-r border-slate-200">
-                                {line.title || EXPENSE_CODE_LABELS[line.sheet] || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap border-r border-slate-200 bg-slate-50/50">
-                                {renderMoneyCell(
-                                  `detail:${selectedDoc.id}:${line.sheet}:annual`,
-                                  line.annualTotal,
-                                  true
-                                )}
-                              </td>
-                              {SHORT_MONTHS.map((_, idx) => {
-                                const m = idx + 1;
-                                const val = line.monthlyDeltas[m] ?? 0;
-                                const isFocusedMonth = monthFilter === m;
-                                return (
+                          {visibleSelectedLines.map((line) => {
+                            const lineOrgKey = `${selectedDoc.id}:${line.sheet}`;
+                            const orgs = line.orgAllocations ?? [];
+                            const hasOrgs = orgs.length > 0;
+                            const isOrgOpen = hasOrgs && expandedLineOrgs.has(lineOrgKey);
+                            return (
+                              <React.Fragment key={line.sheet}>
+                                <tr
+                                  onClick={hasOrgs ? () => toggleLineOrgs(lineOrgKey) : undefined}
+                                  className={`transition-colors ${hasOrgs ? 'cursor-pointer' : ''} ${
+                                    isOrgOpen ? 'bg-teal-50/60' : 'hover:bg-slate-50/70'
+                                  }`}
+                                >
                                   <td
-                                    key={m}
-                                    className={`py-2.5 px-3 text-right whitespace-nowrap ${
-                                      isFocusedMonth ? 'bg-teal-50/70' : ''
+                                    className={`py-2.5 px-3.5 sticky left-0 z-10 font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200 ${
+                                      isOrgOpen ? 'bg-teal-50' : 'bg-white'
                                     }`}
                                   >
-                                    {renderMoneyCell(
-                                      `detail:${selectedDoc.id}:${line.sheet}:${m}`,
-                                      val,
-                                      isFocusedMonth
+                                    <span className="inline-flex items-center gap-1.5">
+                                      {hasOrgs ? (
+                                        <button
+                                          type="button"
+                                          aria-expanded={isOrgOpen}
+                                          aria-label={`Tafsilot — ${line.sheet} moddasi MTT kesimini ${
+                                            isOrgOpen ? 'yig‘ish' : 'yoyish'
+                                          }`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleLineOrgs(lineOrgKey);
+                                          }}
+                                          className="p-0.5 -ml-1 rounded text-slate-500 hover:text-teal-800 hover:bg-teal-100/70 cursor-pointer"
+                                        >
+                                          {isOrgOpen ? (
+                                            <ChevronDown className="w-3.5 h-3.5 text-teal-700" />
+                                          ) : (
+                                            <ChevronRight className="w-3.5 h-3.5" />
+                                          )}
+                                        </button>
+                                      ) : (
+                                        <span className="w-3.5 inline-block shrink-0" aria-hidden="true" />
+                                      )}
+                                      <span>{line.sheet}</span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-3.5 text-slate-700 border-r border-slate-200">
+                                    <span>{line.title || EXPENSE_CODE_LABELS[line.sheet] || '—'}</span>
+                                    {hasOrgs && (
+                                      <span className="ml-2 font-mono text-[11px] text-teal-700">
+                                        ({orgs.length} MTT)
+                                      </span>
                                     )}
                                   </td>
-                                );
-                              })}
-                            </tr>
-                          ))}
+                                  <td className="py-2.5 px-3 text-right whitespace-nowrap border-r border-slate-200 bg-slate-50/50">
+                                    {renderMoneyCell(
+                                      `detail:${selectedDoc.id}:${line.sheet}:annual`,
+                                      line.annualTotal,
+                                      true
+                                    )}
+                                  </td>
+                                  {SHORT_MONTHS.map((_, idx) => {
+                                    const m = idx + 1;
+                                    const val = line.monthlyDeltas[m] ?? 0;
+                                    const isFocusedMonth = monthFilter === m;
+                                    return (
+                                      <td
+                                        key={m}
+                                        className={`py-2.5 px-3 text-right whitespace-nowrap ${
+                                          isFocusedMonth ? 'bg-teal-50/70' : ''
+                                        }`}
+                                      >
+                                        {renderMoneyCell(
+                                          `detail:${selectedDoc.id}:${line.sheet}:${m}`,
+                                          val,
+                                          isFocusedMonth
+                                        )}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+
+                                {isOrgOpen &&
+                                  orgs.map((org, orgIdx) => {
+                                    const smetaBadge = getOrgInlineSmetaBadge(
+                                      line.sheet,
+                                      org.organization,
+                                      org.bogchaNum,
+                                      org.monthlyDeltas
+                                    );
+                                    return (
+                                      <tr
+                                        key={`${lineOrgKey}:detail-org:${orgIdx}`}
+                                        className={`text-[11px] ${
+                                          smetaBadge?.kind === 'diff'
+                                            ? 'bg-red-50/45 hover:bg-red-50/75'
+                                            : 'bg-slate-50/90 hover:bg-slate-100/70'
+                                        }`}
+                                      >
+                                        <td className="py-2 px-3.5 pl-9 sticky left-0 z-10 bg-slate-50 font-mono text-[10px] text-slate-400 whitespace-nowrap border-r border-slate-200">
+                                          MTT
+                                        </td>
+                                        <td className="py-2 px-3.5 font-medium text-slate-800 border-r border-slate-200">
+                                          <span>{org.organization}</span>
+                                          {smetaBadge && (
+                                            <button
+                                              type="button"
+                                              title={smetaBadge.title}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setViewMode('compare');
+                                              }}
+                                              className={`ml-2 font-mono text-[10px] font-semibold hover:underline cursor-pointer ${
+                                                smetaBadge.kind === 'diff'
+                                                  ? 'text-red-700'
+                                                  : 'text-emerald-700'
+                                              }`}
+                                            >
+                                              [{smetaBadge.label}]
+                                            </button>
+                                          )}
+                                        </td>
+                                        <td className="py-2 px-3 text-right whitespace-nowrap border-r border-slate-200 bg-slate-100/40">
+                                          {renderMoneyCell(
+                                            `detail-org:${selectedDoc.id}:${line.sheet}:${orgIdx}:annual`,
+                                            org.annualTotal
+                                          )}
+                                        </td>
+                                      {SHORT_MONTHS.map((_, idx) => {
+                                        const m = idx + 1;
+                                        const isFocusedMonth = monthFilter === m;
+                                        return (
+                                          <td
+                                            key={m}
+                                            className={`py-2 px-3 text-right whitespace-nowrap ${
+                                              isFocusedMonth ? 'bg-teal-50/70' : ''
+                                            }`}
+                                          >
+                                            {renderMoneyCell(
+                                              `detail-org:${selectedDoc.id}:${line.sheet}:${orgIdx}:${m}`,
+                                              org.monthlyDeltas[m] ?? 0,
+                                              isFocusedMonth
+                                            )}
+                                          </td>
+                                        );
+                                      })}
+                                      </tr>
+                                    );
+                                  })}
+                              </React.Fragment>
+                            );
+                          })}
                         </tbody>
                         <tfoot>
                           <tr className="border-t-2 border-slate-200 bg-slate-50 text-xs font-semibold text-slate-900">
@@ -1214,10 +1675,10 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
             </>
           ) : (
             /* Mode 2: Expense-Code Breakdown & Aggregated 12-Month Matrix (expandable per-document rows) */
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-[#DCE3EE] bg-[#F7F9FC] flex flex-wrap items-center justify-between gap-2.5">
                 <div className="space-y-0.5">
-                  <h2 className="text-sm font-semibold text-slate-900">
+                  <h2 className="text-[13.5px] font-semibold text-[#0B1B34]">
                     Xarajat moddalari kesimida G‘azna o‘zgarishlari ({filteredDocs.length} ta hujjat)
                   </h2>
                   <p className="text-[11px] text-slate-500">
@@ -1225,25 +1686,37 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
                   </p>
                 </div>
 
-                {aggregated.rows.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={toggleAllSheetsExpanded}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    disabled={exportingExcel || filteredDocs.length === 0}
+                    onClick={() => void handleExportExcel(filteredDocs, false)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-white hover:bg-emerald-50 disabled:opacity-50 border border-emerald-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    {allSheetsExpanded ? (
-                      <>
-                        <ChevronsDownUp className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                        <span>Barchasini yig‘ish</span>
-                      </>
-                    ) : (
-                      <>
-                        <ChevronsUpDown className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                        <span>Hujjatlarni yoyish</span>
-                      </>
-                    )}
+                    <Download className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                    <span>{exportingExcel ? 'Tayyorlanmoqda...' : 'Excel (.xlsx)'}</span>
                   </button>
-                )}
+
+                  {aggregated.rows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleAllSheetsExpanded}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0B1B34] bg-white hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {allSheetsExpanded ? (
+                        <>
+                          <ChevronsDownUp className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                          <span>Barchasini yig‘ish</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronsUpDown className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                          <span>Hujjatlarni yoyish</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {aggregated.rows.length === 0 ? (

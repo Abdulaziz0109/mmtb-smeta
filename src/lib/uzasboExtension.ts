@@ -6,7 +6,7 @@ import {
 } from './smetaDistribution';
 
 export const DEFAULT_SYNC_FOLDER_NAME = 'MMTB_UzASBO_Sync';
-export const EXTENSION_VERSION = '2.3.0';
+export const EXTENSION_VERSION = '2.4.0';
 
 export interface ExtensionBuildConfig {
   syncFolderName: string;
@@ -934,22 +934,32 @@ async function pageFetchTreasDetailsBatch(rowsBatch) {
     } catch {}
     return '';
   };
-  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json', 'lang-code': 'uz_latn' };
   const jwt = findJwt(localStorage) || findJwt(sessionStorage);
   if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const tryGet = async (url) => {
+    try {
+      const r = await fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: hdrs,
+      });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    }
+  };
 
   const out = [];
   for (const row of rowsBatch) {
     let detail = null;
     if (row && row.id) {
-      try {
-        const r = await fetch('https://uzasbo.uz/api/treas/TreasBudget/Get/' + row.id, {
-          method: 'GET',
-          credentials: 'include',
-          headers: hdrs,
-        });
-        if (r.ok) detail = await r.json();
-      } catch {}
+      detail = await tryGet('https://uzasbo.uz/api/treas/TreasBudget/Get/' + row.id);
+    }
+    if (!detail && row && row.treasId && String(row.treasId) !== String(row.id)) {
+      detail = await tryGet('https://uzasbo.uz/api/treas/TreasBudget/Get/' + row.treasId);
     }
     out.push(Object.assign({}, row, { detail }));
   }
@@ -970,7 +980,7 @@ async function pageFetchMarkazBudgetRegistery(params) {
     } catch {}
     return '';
   };
-  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json', 'lang-code': 'uz_latn' };
   const jwt = findJwt(localStorage) || findJwt(sessionStorage);
   if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
 
@@ -994,9 +1004,19 @@ async function pageFetchMarkazBudgetRegistery(params) {
     'https://uzasbo.uz/api/budget/BudgetRegistery/GetList',
   ];
 
-  const rowsOut = [];
-  for (const ep of endpoints) {
-    const firstPayload = {
+  const payloadCandidates = [
+    {
+      page: 1,
+      pageSize: 100,
+      search: '',
+      sortBy: '',
+      orderType: 'asc',
+      total: 0,
+      startDate: '01.01.' + params.year,
+      endDate: '31.12.' + params.year,
+      orgSettlementAccountId: params.target.accountId,
+    },
+    {
       page: 1,
       pageSize: 100,
       search: '',
@@ -1009,35 +1029,36 @@ async function pageFetchMarkazBudgetRegistery(params) {
       settlementAccountCode: params.target.accountCode,
       settlementAccountId: params.target.accountId,
       orgSettlementAccountId: params.target.accountId,
-    };
-    let res = await postJson(ep, firstPayload);
-    let rows = (res && (res.rows || res.data)) || [];
-    let activePayload = firstPayload;
+    },
+    {
+      page: 1,
+      pageSize: 100,
+      search: '',
+      sortBy: '',
+      orderType: 'asc',
+      total: 0,
+      startDate: '01.01.' + params.year,
+      endDate: '31.12.' + params.year,
+    },
+  ];
 
-    if (!rows.length && res) {
-      const minimalPayload = {
-        page: 1,
-        pageSize: 100,
-        search: '',
-        sortBy: '',
-        orderType: 'asc',
-        total: 0,
-        startDate: '01.01.' + params.year,
-        endDate: '31.12.' + params.year,
-        orgSettlementAccountId: params.target.accountId,
-      };
-      const res2 = await postJson(ep, minimalPayload);
-      const rows2 = (res2 && (res2.rows || res2.data)) || [];
-      if (rows2.length) {
-        rows = rows2;
-        activePayload = minimalPayload;
+  const rowsOut = [];
+  for (const ep of endpoints) {
+    let activePayload = null;
+    let firstRows = [];
+    for (const cand of payloadCandidates) {
+      const res = await postJson(ep, cand);
+      const rows = (res && (res.rows || res.data)) || [];
+      if (rows.length > 0) {
+        firstRows = rows;
+        activePayload = cand;
+        break;
       }
     }
-
-    if (!rows.length) continue;
-    rowsOut.push(...rows);
-    for (let page = 2; page <= 20; page++) {
-      if (rows.length < 100) break;
+    if (!firstRows.length || !activePayload) continue;
+    rowsOut.push(...firstRows);
+    for (let page = 2; page <= 25; page++) {
+      if (firstRows.length < 100 && page === 2) break;
       const nextRes = await postJson(ep, Object.assign({}, activePayload, { page }));
       const nextRows = (nextRes && (nextRes.rows || nextRes.data)) || [];
       if (!nextRows.length) break;
@@ -1047,24 +1068,129 @@ async function pageFetchMarkazBudgetRegistery(params) {
     break;
   }
 
-  const enteredIdsSet = new Set();
-  const collectIds = (list) => {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      const tid = item.treasBudgetId ?? item.treasId ?? item.treasuryBudgetId ?? item.gaznaBudgetId;
-      const clean = String(tid ?? '').replace(/\\D/g, '');
-      if (clean && clean !== '0' && clean.length >= 5) enteredIdsSet.add(clean);
-      if (Array.isArray(item.children)) collectIds(item.children);
-      if (Array.isArray(item.subRows)) collectIds(item.subRows);
+  // Deduplicate by id and keep only matching settlementAccount when present
+  const targetAccDigits = String(params.target.accountCode || '').replace(/\\D/g, '');
+  const seenIds = new Set();
+  const filteredRows = [];
+  for (const item of rowsOut) {
+    if (!item || typeof item !== 'object') continue;
+    const idKey = item.id !== undefined ? String(item.id) : '';
+    if (idKey && seenIds.has(idKey)) continue;
+    const rowAcc = String(
+      item.settlementAccountCode ?? item.orgSettlementAccount ?? item.settlementAccount ?? ''
+    ).replace(/\\D/g, '');
+    if (targetAccDigits && rowAcc && rowAcc.length >= 20 && rowAcc !== targetAccDigits) {
+      continue;
     }
-  };
-  collectIds(rowsOut);
+    if (idKey) seenIds.add(idKey);
+    filteredRows.push(item);
+  }
 
   return {
-    rows: rowsOut,
-    enteredTreasBudgetIds: Array.from(enteredIdsSet),
+    rows: filteredRows.length > 0 ? filteredRows : rowsOut,
   };
+}
+
+// Fetches 1st '+' (GET BudgetRegistery/Get/{id}) AND 2nd '+' (POST BudgetRegistery/GetTable)
+// to pull exact per-kindergarten 12-month sums without manual copying or UI column-shift bugs!
+async function pageFetchBudgetRegisteryDetailsBatch(rowsBatch) {
+  const findJwt = (storage) => {
+    try {
+      for (const k of Object.keys(storage)) {
+        const v = storage.getItem(k) || '';
+        if (v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        if (v.includes('eyJ')) {
+          const m = v.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        }
+      }
+    } catch {}
+    return '';
+  };
+  const hdrs = { 'Content-Type': 'application/json', Accept: 'application/json', 'lang-code': 'uz_latn' };
+  const jwt = findJwt(localStorage) || findJwt(sessionStorage);
+  if (jwt) hdrs.Authorization = 'Bearer ' + jwt;
+
+  const tryGet = async (url) => {
+    try {
+      const r = await fetch(url, { method: 'GET', credentials: 'include', headers: hdrs });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const tryPost = async (url, body) => {
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: hdrs,
+        body: JSON.stringify(body),
+      });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const out = [];
+  const enteredIds = [];
+
+  for (const row of rowsBatch) {
+    if (!row || typeof row !== 'object') continue;
+    let detail = null;
+    const orgTables = {};
+    const regId = row.id;
+
+    if (regId) {
+      detail = await tryGet('https://uzasbo.uz/api/fin/BudgetRegistery/Get/' + regId);
+      const tables =
+        (detail && Array.isArray(detail.tables) && detail.tables) ||
+        (detail && detail.data && Array.isArray(detail.data.tables) && detail.data.tables) ||
+        [];
+
+      const codes = new Set();
+      for (const t of tables) {
+        if (!t || typeof t !== 'object') continue;
+        const rawCode = String(t.itemOfExpenseCode ?? t.expenseCode ?? t.code ?? '').replace(/\\D/g, '');
+        if (rawCode.length === 7 && !rawCode.endsWith('0000')) {
+          codes.add(rawCode);
+        }
+      }
+
+      for (const code of codes) {
+        const orgRes = await tryPost('https://uzasbo.uz/api/fin/BudgetRegistery/GetTable', {
+          ownerId: regId,
+          code,
+        });
+        if (orgRes) {
+          orgTables[code] = orgRes;
+        }
+      }
+    }
+
+    const candidates = [
+      row.treasBudgetId,
+      row.asboTreasBudgetId,
+      row.treasId,
+      detail && detail.treasBudgetId,
+      detail && detail.asboTreasBudgetId,
+      detail && detail.treasId,
+    ];
+    for (const c of candidates) {
+      const clean = String(c ?? '').replace(/\\D/g, '');
+      if (clean && clean !== '0' && clean.length >= 5) {
+        enteredIds.push(clean);
+      }
+    }
+
+    out.push(Object.assign({}, row, { detail, orgTables }));
+  }
+
+  return { rows: out, enteredIds };
 }
 
 async function pageFetchMarkazPaymentRegistry(params) {
@@ -1349,19 +1475,50 @@ async function runMarkazJob(job) {
     await setJobState({
       status: 'running',
       mode: 'markaz',
-      percent: basePct + Math.round(spanPct * 0.72),
-      step: t.name + ' (' + t.suffix + '): Smetalar reestri (Terilgan IDlar)...',
+      percent: basePct + Math.round(spanPct * 0.56),
+      step: t.name + ' (' + t.suffix + '): Smetalar reestri ro‘yxati olinmoqda...',
       detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length,
       startedAt,
     });
-    const regResult = await execInTab(tab.id, pageFetchMarkazBudgetRegistery, [{
+    const regListRes = await execInTab(tab.id, pageFetchMarkazBudgetRegistery, [{
       year: job.year,
       target: t,
     }]);
-    const budgetRegistery = (regResult && Array.isArray(regResult.rows)) ? regResult.rows : [];
-    const enteredTreasBudgetIds = (regResult && Array.isArray(regResult.enteredTreasBudgetIds))
-      ? regResult.enteredTreasBudgetIds
-      : [];
+    const regHeaders = (regListRes && Array.isArray(regListRes.rows)) ? regListRes.rows : [];
+    const budgetRegistery = [];
+    const enteredIdsSet = new Set();
+
+    // Fetch 1st '+' (Get/{id}) and 2nd '+' (GetTable -> per-MTT 12 months) in batches of 4
+    const regBatchSize = 4;
+    for (let rIdx = 0; rIdx < regHeaders.length; rIdx += regBatchSize) {
+      if (cancelRequested) break;
+      const regChunk = regHeaders.slice(rIdx, rIdx + regBatchSize);
+      const regPct = basePct + Math.round(spanPct * (0.58 + 0.22 * (rIdx / Math.max(1, regHeaders.length))));
+      await setJobState({
+        status: 'running',
+        mode: 'markaz',
+        percent: regPct,
+        step:
+          t.name +
+          ' (' +
+          t.suffix +
+          '): Smetalar reestri + MTT kesimi (' +
+          Math.min(rIdx + regBatchSize, regHeaders.length) +
+          '/' +
+          regHeaders.length +
+          ')...',
+        detail: 'F2: ' + f2Count + ' · G‘azna: ' + treasBudgets.length,
+        startedAt,
+      });
+      const detRes = await execInTab(tab.id, pageFetchBudgetRegisteryDetailsBatch, [regChunk]);
+      if (detRes && Array.isArray(detRes.rows)) {
+        budgetRegistery.push(...detRes.rows);
+      }
+      if (detRes && Array.isArray(detRes.enteredIds)) {
+        for (const eid of detRes.enteredIds) enteredIdsSet.add(eid);
+      }
+    }
+    const enteredTreasBudgetIds = Array.from(enteredIdsSet);
 
     if (cancelRequested) continue;
 

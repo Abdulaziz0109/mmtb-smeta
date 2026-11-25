@@ -46,9 +46,11 @@ function buildStandardSheet(
         runningBalance = qoldiq;
         qoldiqSumsByMonth[m - 1] += qoldiq;
       } else {
+        const plus = seedKassa[`${bNum}:${m}:Plus`] ?? 0;
+        const minus = seedKassa[`${bNum}:${m}:Minus`] ?? 0;
         const kassa = seedKassa[`${bNum}:${m}:Kassa`] ?? 0;
-        const qoldiq = Math.round((runningBalance - kassa) * 100) / 100;
-        r.push(runningBalance, 0, 0, kassa, qoldiq);
+        const qoldiq = Math.round((runningBalance + plus - minus - kassa) * 100) / 100;
+        r.push(runningBalance, plus, minus, kassa, qoldiq);
         runningBalance = qoldiq;
         qoldiqSumsByMonth[m - 1] += qoldiq;
       }
@@ -98,6 +100,10 @@ export function createDemoSmetaBuffer(): { fileName: string; buffer: ArrayBuffer
   };
   const seed4222: Record<string, number> = {
     '1:2:Kassa': 17640000, // 14 364 000 + 3 276 000
+    // Seed realistic November Reestr vs Smeta demo comparison against doc #360 (-5M / -6M / -4M):
+    // 1-MTT matches (-5M), 5-MTT has a -1.5M mismatch (-4.5M in Smeta), 9-MTT is missing in Smeta
+    '1:11:Minus': 5000000,
+    '5:11:Minus': 4500000,
   };
   const seed4224: Record<string, number> = {
     '1:3:Kassa': 830000, // 415 000 + 415 000

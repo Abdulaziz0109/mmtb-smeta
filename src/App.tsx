@@ -828,7 +828,7 @@ export default function App() {
       }),
       activeBudgetDocs: budgetDocs.map(
         (d) =>
-          `${d.id}:${d.docSum}:${d.lines.length}:${d.alreadyEntered ? 1 : 0}:${d.registryDocNumber || ''}`
+          `${d.id}:${d.docSum}:${d.lines.length}:${d.lines.reduce((s, l) => s + (l.orgAllocations?.length || 0), 0)}:${d.alreadyEntered ? 1 : 0}:${d.registryDocNumber || ''}`
       ),
       errorSheets: Object.values(visualDirectives)
         .filter((d) => d.status === 'error')
@@ -1374,8 +1374,24 @@ export default function App() {
       const hit = (tid && matches.get(tid)) || (id && matches.get(id));
       if (hit) {
         matchedCount += 1;
+        let nextLines = d.lines;
+        if (hit.detailLines && hit.detailLines.length > 0) {
+          if (d.lines.length === 0) {
+            nextLines = hit.detailLines;
+          } else {
+            const bySheet = new Map(hit.detailLines.map((l) => [l.sheet, l]));
+            nextLines = d.lines.map((line) => {
+              const regLine = bySheet.get(line.sheet);
+              if (regLine?.orgAllocations && regLine.orgAllocations.length > 0) {
+                return { ...line, orgAllocations: regLine.orgAllocations };
+              }
+              return line;
+            });
+          }
+        }
         return {
           ...d,
+          lines: nextLines,
           alreadyEntered: true,
           registryDocId: hit.registryDocId || d.registryDocId,
           registryDocNumber: hit.registryDocNumber || d.registryDocNumber,
@@ -2147,16 +2163,16 @@ export default function App() {
   const formattedLastUpdated = formatUpdatedAtUz(effectiveLastUpdatedAt);
 
   const renderSessionFooter = () => (
-    <div className="p-3 border-t border-slate-200 space-y-2.5">
-      <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 space-y-1">
-        <div className="text-[11px] font-semibold text-slate-800">
+    <div className="p-2.5 border-t border-white/10 space-y-2">
+      <div className="bg-[#112444] border border-white/10 rounded-md px-2.5 py-2 space-y-0.5">
+        <div className="text-[11px] font-semibold text-slate-100">
           {role === 'accountant' ? 'Buxgalter kabineti' : 'Iqtisodchi kabineti'}
         </div>
-        <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-          <Clock className="w-3 h-3 text-teal-700 shrink-0" />
+        <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+          <Clock className="w-3 h-3 text-sky-400 shrink-0" />
           <span>Oxirgi yangilangan:</span>
         </div>
-        <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums pl-4.5">
+        <div className="font-mono text-[11px] font-semibold text-white tabular-nums pl-4.5">
           {formattedLastUpdated}
         </div>
       </div>
@@ -2168,9 +2184,9 @@ export default function App() {
             setAccessModalOpen(true);
             setMobileMenuOpen(false);
           }}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-sky-200 bg-[#142B52] hover:bg-[#1B396B] border border-white/10 rounded-md transition-colors whitespace-nowrap cursor-pointer"
         >
-          <KeyRound className="w-3.5 h-3.5 shrink-0" />
+          <KeyRound className="w-3.5 h-3.5 shrink-0 text-sky-300" />
           <span>Buxgalter kirishi / Parol</span>
         </button>
       )}
@@ -2178,17 +2194,17 @@ export default function App() {
       <button
         type="button"
         onClick={handleLogout}
-        className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+        className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-300 hover:text-white bg-transparent hover:bg-white/8 border border-white/12 rounded-md transition-colors whitespace-nowrap cursor-pointer"
       >
-        <LogOut className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+        <LogOut className="w-3.5 h-3.5 shrink-0 text-slate-400" />
         <span>Chiqish</span>
       </button>
     </div>
   );
 
   const renderYearSelector = (idSuffix: string) => (
-    <div className="px-3 pt-3 pb-2 border-b border-slate-100">
-      <label htmlFor={`fiscal-year-${idSuffix}`} className="block text-[11px] font-medium text-slate-500 mb-1">
+    <div className="px-2.5 pt-2.5 pb-2.5 border-b border-white/10">
+      <label htmlFor={`fiscal-year-${idSuffix}`} className="block text-[10.5px] font-medium text-slate-400 mb-1">
         Moliya yili (Arxiv)
       </label>
       <div className="flex items-center gap-1.5">
@@ -2197,10 +2213,10 @@ export default function App() {
             id={`fiscal-year-${idSuffix}`}
             value={accountantSelectedYear}
             onChange={(e) => setAccountantSelectedYear(Number(e.target.value))}
-            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600 cursor-pointer"
+            className="flex-1 min-w-0 px-2 py-1.5 text-xs font-mono font-semibold text-white bg-[#132645] border border-white/15 rounded-md focus:outline-none focus:border-sky-400 cursor-pointer"
           >
             {accountantSelectableYears.map((y) => (
-              <option key={y} value={y}>
+              <option key={y} value={y} className="bg-[#0B1B34] text-white">
                 {y}-yil
               </option>
             ))}
@@ -2211,7 +2227,7 @@ export default function App() {
               id={`fiscal-year-${idSuffix}`}
               value={activeYear}
               onChange={(e) => handleSelectYear(Number(e.target.value))}
-              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600 cursor-pointer"
+              className="flex-1 min-w-0 px-2 py-1.5 text-[11.5px] font-mono font-semibold text-white bg-[#132645] border border-white/15 rounded-md focus:outline-none focus:border-sky-400 cursor-pointer"
             >
               {selectableYears.map((y) => {
                 const rec = yearArchive.years[y];
@@ -2222,8 +2238,8 @@ export default function App() {
                       ? 'Arxiv'
                       : 'Joriy';
                 return (
-                  <option key={y} value={y}>
-                    {y}-yil ({tag})
+                  <option key={y} value={y} className="bg-[#0B1B34] text-white">
+                    {y} · {tag}
                   </option>
                 );
               })}
@@ -2236,7 +2252,7 @@ export default function App() {
                 setActiveNav('forecast');
                 setMobileMenuOpen(false);
               }}
-              className="px-2 py-1.5 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              className="px-2 py-1.5 text-[11px] font-mono font-semibold text-sky-200 bg-[#16325C] hover:bg-[#1E437A] border border-white/10 rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               +{activeYear + 1}
             </button>
@@ -2254,12 +2270,12 @@ export default function App() {
       (accExportSelection.selectedSheets.length > 0 && accExportSelection.selectedMonths.length > 0));
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
-      {/* Desktop Left Sidebar — Economist ONLY, collapsible */}
+    <div className="min-h-screen bg-[#F3F5F9] text-slate-900 flex">
+      {/* Slim Deep Treasury Navy Left Sidebar — Economist ONLY, collapsible */}
       {showEconomistSidebar && !sidebarCollapsed && (
-        <aside className="hidden lg:flex lg:flex-col w-62 shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
-          <div className="h-16 px-4 pl-6 flex items-center justify-between border-b border-slate-200">
-            <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+        <aside className="hidden lg:flex lg:flex-col w-[216px] shrink-0 bg-[#0B1B34] text-slate-100 border-r border-[#162C50] sticky top-0 h-screen">
+          <div className="h-[52px] px-3.5 flex items-center justify-between border-b border-white/10">
+            <span className="text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
               MMTB Smeta
             </span>
             <button
@@ -2267,7 +2283,7 @@ export default function App() {
               onClick={() => setSidebarCollapsed(true)}
               aria-label="Menyuni yig‘ish"
               title="Menyuni yig‘ish"
-              className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+              className="p-1.5 text-slate-400 hover:text-white hover:bg-white/10 rounded-md transition-colors cursor-pointer"
             >
               <PanelLeftClose className="w-4 h-4" />
             </button>
@@ -2275,7 +2291,7 @@ export default function App() {
 
           {renderYearSelector('desktop')}
 
-          <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto" aria-label="Asosiy bo‘limlar">
+          <nav className="flex-1 px-2 py-2.5 space-y-0.5 overflow-y-auto" aria-label="Asosiy bo‘limlar">
             {visibleNavItems.map((item) => {
               const Icon = item.icon;
               const isActive = effectiveNav === item.key;
@@ -2285,14 +2301,14 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveNav(item.key)}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     isActive
-                      ? 'bg-teal-50 text-teal-800'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      ? 'bg-[#173564] text-white'
+                      : 'text-slate-300 hover:bg-white/6 hover:text-white'
                   }`}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`} />
-                  <span>{item.label}</span>
+                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-sky-300' : 'text-slate-400'}`} />
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}
@@ -2306,24 +2322,24 @@ export default function App() {
       {showEconomistSidebar && mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-900/30"
+            className="fixed inset-0 bg-[#0B1B34]/50"
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-64 max-w-full bg-white h-full border-r border-slate-200 flex flex-col z-10">
-            <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200">
-              <span className="text-base font-bold tracking-tight text-slate-900">MMTB Smeta</span>
+          <aside className="relative w-60 max-w-full bg-[#0B1B34] text-slate-100 h-full border-r border-[#162C50] flex flex-col z-10">
+            <div className="h-[52px] px-4 flex items-center justify-between border-b border-white/10">
+              <span className="text-[15px] font-bold tracking-tight text-white">MMTB Smeta</span>
               <button
                 type="button"
                 aria-label="Menyuni yopish"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+                className="p-1.5 text-slate-400 hover:text-white rounded-md"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             {renderYearSelector('mobile')}
-            <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Mobil navigatsiya">
+            <nav className="flex-1 p-2 space-y-0.5 overflow-y-auto" aria-label="Mobil navigatsiya">
               {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = effectiveNav === item.key;
@@ -2335,13 +2351,13 @@ export default function App() {
                       setActiveNav(item.key);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg whitespace-nowrap ${
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium rounded-md whitespace-nowrap ${
                       isActive
-                        ? 'bg-teal-50 text-teal-800'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        ? 'bg-[#173564] text-white'
+                        : 'text-slate-300 hover:bg-white/6 hover:text-white'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
+                    <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-sky-300' : 'text-slate-400'}`} />
                     <span>{item.label}</span>
                   </button>
                 );
@@ -2354,8 +2370,14 @@ export default function App() {
 
       {/* Main Content Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean 1-row Top Bar */}
-        <header className="min-h-16 bg-white border-b border-slate-200 px-4 lg:px-6 py-2 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-20">
+        {/* Crisp 1-Row Top Bar (White for Economist with Navy Sidebar; Deep Treasury Navy for Accountant) */}
+        <header
+          className={`min-h-[52px] px-3.5 lg:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2.5 sticky top-0 z-20 ${
+            role === 'accountant'
+              ? 'bg-[#0B1B34] text-white border-b border-[#1A3358]'
+              : 'bg-white text-slate-900 border-b border-[#DCE3EE]'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             {showEconomistSidebar ? (
               <>
@@ -2363,7 +2385,7 @@ export default function App() {
                   type="button"
                   aria-label="Menyuni ochish"
                   onClick={() => setMobileMenuOpen(true)}
-                  className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-lg"
+                  className="lg:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 rounded-md"
                 >
                   <Menu className="w-5 h-5" />
                 </button>
@@ -2373,21 +2395,21 @@ export default function App() {
                     onClick={() => setSidebarCollapsed(false)}
                     aria-label="Menyuni ochish"
                     title="Chap menyuni ochish"
-                    className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-white bg-[#0B1B34] hover:bg-[#16325C] rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    <PanelLeftOpen className="w-4 h-4 text-teal-700" />
+                    <PanelLeftOpen className="w-3.5 h-3.5 text-sky-300" />
                     <span>Menyu</span>
                   </button>
                 )}
                 {sidebarCollapsed && (
-                  <span className="hidden lg:inline text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap pr-1">
+                  <span className="hidden lg:inline text-sm font-bold tracking-tight text-[#0B1B34] whitespace-nowrap pr-1">
                     MMTB Smeta
                   </span>
                 )}
-                <div className="flex items-center gap-2 text-sm truncate">
+                <div className="flex items-center gap-2 text-[13px] truncate">
                   <span className="text-slate-400 hidden sm:inline">Iqtisodchi</span>
                   <span className="text-slate-300 hidden sm:inline" aria-hidden="true">/</span>
-                  <span className="font-semibold text-slate-900 truncate">{currentNavLabel}</span>
+                  <span className="font-semibold text-[#0B1B34] truncate">{currentNavLabel}</span>
                   <span className="text-slate-300 hidden md:inline" aria-hidden="true">·</span>
                   <span className="text-xs text-slate-600 font-mono hidden md:inline whitespace-nowrap">
                     {displayedYear}-yil
@@ -2403,15 +2425,15 @@ export default function App() {
                 </div>
               </>
             ) : (
-              /* Unified Single-Row Accountant Header Left: Brand + 2-Tab Nav + Year (NO left sidebar!) */
+              /* Unified Single-Row Accountant Deep Treasury Navy Header */
               <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+                <span className="text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
                   MMTB Smeta
                 </span>
-                <span className="text-slate-300 hidden sm:inline" aria-hidden="true">/</span>
+                <span className="text-white/25 hidden sm:inline" aria-hidden="true">/</span>
                 <nav
                   aria-label="Buxgalter bo‘limlari"
-                  className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg"
+                  className="inline-flex items-center p-0.5 bg-white/8 border border-white/12 rounded-md"
                 >
                   {ACCOUNTANT_NAV_ITEMS.map((item) => {
                     const Icon = item.icon;
@@ -2422,13 +2444,13 @@ export default function App() {
                         type="button"
                         onClick={() => setAccountantNav(item.key)}
                         aria-current={isActive ? 'page' : undefined}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
                           isActive
-                            ? 'bg-white text-teal-800 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
+                            ? 'bg-white text-[#0B1B34] font-semibold'
+                            : 'text-slate-200 hover:text-white'
                         }`}
                       >
-                        <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`} />
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#0F294A]' : 'text-sky-300/80'}`} />
                         <span>{item.label}</span>
                       </button>
                     );
@@ -2438,10 +2460,10 @@ export default function App() {
                   aria-label="Moliya yili"
                   value={accountantSelectedYear}
                   onChange={(e) => setAccountantSelectedYear(Number(e.target.value))}
-                  className="px-2.5 py-1 text-xs font-mono font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600 cursor-pointer"
+                  className="px-2.5 py-1 text-xs font-mono font-semibold text-white bg-[#132645] border border-white/15 rounded-md focus:outline-none focus:border-sky-400 cursor-pointer"
                 >
                   {accountantSelectableYears.map((y) => (
-                    <option key={y} value={y}>
+                    <option key={y} value={y} className="bg-[#0B1B34] text-white">
                       {y}-yil
                     </option>
                   ))}
@@ -2455,30 +2477,29 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveNav('uzasbo')}
-                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                 title="Avto-sinxron papka kuzatilmoqda"
               >
                 <FolderSync className="w-3.5 h-3.5 text-emerald-700" />
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
                 <span>Papka: {browserDirName || syncFolderName}</span>
               </button>
             )}
 
             {role === 'accountant' ? (
               <>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border bg-teal-50/70 border-teal-200 text-teal-950 text-xs font-medium whitespace-nowrap">
-                  <Clock className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                <span className="inline-flex items-center gap-1.5 text-xs text-slate-300 whitespace-nowrap pr-1">
+                  <Clock className="w-3.5 h-3.5 text-sky-300 shrink-0" />
                   <span className="hidden sm:inline">Oxirgi yangilangan:</span>
-                  <span className="font-mono font-semibold tabular-nums">{formattedLastUpdated}</span>
+                  <span className="font-mono font-semibold text-white tabular-nums">{formattedLastUpdated}</span>
                 </span>
 
                 {authSession && (
                   <button
                     type="button"
                     onClick={() => fetchAccountantQoldiq(authSession.token, true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-[#142B52] hover:bg-[#1B396B] border border-white/15 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    <RefreshCw className="w-3.5 h-3.5 text-teal-700" />
+                    <RefreshCw className="w-3.5 h-3.5 text-sky-300" />
                     <span>Yangilash</span>
                   </button>
                 )}
@@ -2488,7 +2509,7 @@ export default function App() {
                     type="button"
                     disabled={isExportingAccountant || !canDownloadAccountantHeader}
                     onClick={() => handleExportAccountantExcel(accExportSelection ?? undefined)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-600 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>{isExportingAccountant ? 'Tayyorlanmoqda...' : 'Excel yuklab olish (.xlsx)'}</span>
@@ -2499,16 +2520,16 @@ export default function App() {
                   type="button"
                   onClick={handleLogout}
                   title="Chiqish"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:text-white bg-transparent hover:bg-white/10 border border-white/15 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5 text-slate-500" />
+                  <LogOut className="w-3.5 h-3.5 text-slate-300" />
                   <span className="hidden sm:inline">Chiqish</span>
                 </button>
               </>
             ) : (
               <>
                 <div className="hidden xl:flex items-center gap-1.5 text-xs text-slate-500 whitespace-nowrap">
-                  <Clock className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                  <Clock className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
                   <span>Oxirgi yangilangan:</span>
                   <span className="font-mono font-semibold text-slate-800 tabular-nums">
                     {formattedLastUpdated}
@@ -2520,10 +2541,10 @@ export default function App() {
                     type="button"
                     disabled={isExporting}
                     onClick={handleExportSmeta}
-                    className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       effectiveNav === 'smeta'
-                        ? 'text-white bg-teal-700 hover:bg-teal-800'
-                        : 'text-slate-700 bg-white hover:bg-slate-50 border border-slate-200'
+                        ? 'text-white bg-[#0F294A] hover:bg-[#163A66]'
+                        : 'text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE]'
                     }`}
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -2536,9 +2557,9 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleLoadDemo}
-                      className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <Database className="w-3.5 h-3.5 text-teal-700" />
+                      <Database className="w-3.5 h-3.5 text-[#0F294A]" />
                       Namuna yuklash
                     </button>
                   )
@@ -2552,7 +2573,7 @@ export default function App() {
         {bannerMsg && (
           <div
             role="status"
-            className={`px-4 lg:px-8 py-2.5 text-xs font-medium border-b flex items-center justify-between gap-4 ${
+            className={`px-4 lg:px-5 py-2 text-xs font-medium border-b flex items-center justify-between gap-4 ${
               bannerMsg.type === 'ok'
                 ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
                 : 'bg-red-50 text-red-900 border-red-200'
@@ -2573,12 +2594,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Main Viewport */}
-        <main
-          className={`flex-1 p-4 lg:p-6 w-full mx-auto ${
-            role === 'accountant' || sidebarCollapsed ? 'max-w-[1600px]' : 'max-w-[1360px]'
-          }`}
-        >
+        {/* Main Viewport — Full-width laptop utilization */}
+        <main className="flex-1 p-3.5 lg:p-5 w-full max-w-[1680px] mx-auto">
           {effectiveNav === 'smeta' && role === 'economist' && (
             <SmetaWorkspace
               smetaInfo={smetaInfo}
@@ -2659,6 +2676,8 @@ export default function App() {
                       centralAccountCode: g.centralAccountCode,
                     }))
               }
+              smetaInfo={role === 'economist' ? smetaInfo : undefined}
+              bogchalar={role === 'economist' ? bogchalar : undefined}
               onImportMarkazJson={role === 'economist' ? handleImportMarkazJson : undefined}
               onToggleDocEntered={role === 'economist' ? handleToggleBudgetDocEntered : undefined}
               onApplyRegistryMatches={role === 'economist' ? handleApplyRegistryMatches : undefined}

@@ -11,12 +11,22 @@ export const DEFAULT_MARKAZ_SETTLEMENT_ACCOUNT = '100022860182067091100072035';
 export const DEFAULT_MARKAZ_SETTLEMENT_ACCOUNT_ID = 647224;
 export const DEFAULT_MARKAZ_SALARY_ACCOUNT = '100010860182067091100072001';
 
+export interface BudgetOrgAllocation {
+  organization: string; // e.g. "5-сон МТМ"
+  organizationId?: string;
+  bogchaNum?: number | null;
+  monthlyDeltas: Record<number, number>; // 1..12 -> official signed delta
+  annualTotal: number;
+}
+
 export interface BudgetChangeLine {
   sheet: string; // "42 52 110"
   rawCode: string; // "4252110"
   title: string;
   monthlyDeltas: Record<number, number>; // 1..12 -> official signed delta
   annualTotal: number;
+  /** Per-kindergarten 12-month breakdown from UzASBO Smetalar reestri (BudgetRegistery/GetTable) */
+  orgAllocations?: BudgetOrgAllocation[];
 }
 
 export interface BudgetChangeDoc {
@@ -103,9 +113,11 @@ export interface SmetaDeltaComparison {
 
 export interface RegistryMatchInfo {
   treasBudgetId: string;
+  asboTreasBudgetId?: string;
   registryDocId?: string;
   registryDocNumber?: string;
   registryStatus?: string;
+  detailLines?: BudgetChangeLine[];
 }
 
 export interface ParsedMarkazBundle {
@@ -127,19 +139,68 @@ function round2(n: number): number {
 }
 
 const MONTH_FIELD_CANDIDATES: Array<{ monthIdx: number; keys: string[] }> = [
-  { monthIdx: 1, keys: ['month1', 'january', 'jan', 'm1', 'yanvar', 'январь'] },
-  { monthIdx: 2, keys: ['month2', 'february', 'feb', 'm2', 'fevral', 'февраль'] },
-  { monthIdx: 3, keys: ['month3', 'march', 'mar', 'm3', 'mart', 'март'] },
-  { monthIdx: 4, keys: ['month4', 'april', 'apr', 'm4', 'aprel', 'апрель'] },
-  { monthIdx: 5, keys: ['month5', 'may', 'm5', 'май'] },
-  { monthIdx: 6, keys: ['month6', 'june', 'jun', 'm6', 'iyun', 'июнь'] },
-  { monthIdx: 7, keys: ['month7', 'july', 'jul', 'm7', 'iyul', 'июль'] },
-  { monthIdx: 8, keys: ['month8', 'august', 'aug', 'm8', 'avgust', 'август'] },
-  { monthIdx: 9, keys: ['month9', 'september', 'sep', 'm9', 'sentyabr', 'сентябрь'] },
-  { monthIdx: 10, keys: ['month10', 'october', 'oct', 'm10', 'oktyabr', 'октябрь'] },
-  { monthIdx: 11, keys: ['month11', 'november', 'nov', 'm11', 'noyabr', 'ноябрь'] },
-  { monthIdx: 12, keys: ['month12', 'december', 'dec', 'm12', 'dekabr', 'декабр', 'декабрь'] },
+  { monthIdx: 1, keys: ['month1', 'month01', 'month_1', 'january', 'januarysum', 'jan', 'm1', 'm01', 'sum1', 'yanvar', 'январь'] },
+  { monthIdx: 2, keys: ['month2', 'month02', 'month_2', 'february', 'februarysum', 'feb', 'm2', 'm02', 'sum2', 'fevral', 'февраль'] },
+  { monthIdx: 3, keys: ['month3', 'month03', 'month_3', 'march', 'marchsum', 'mar', 'm3', 'm03', 'sum3', 'mart', 'март'] },
+  { monthIdx: 4, keys: ['month4', 'month04', 'month_4', 'april', 'aprilsum', 'apr', 'm4', 'm04', 'sum4', 'aprel', 'апрель'] },
+  { monthIdx: 5, keys: ['month5', 'month05', 'month_5', 'may', 'maysum', 'm5', 'm05', 'sum5', 'май'] },
+  { monthIdx: 6, keys: ['month6', 'month06', 'month_6', 'june', 'junesum', 'jun', 'm6', 'm06', 'sum6', 'iyun', 'июнь'] },
+  { monthIdx: 7, keys: ['month7', 'month07', 'month_7', 'july', 'julysum', 'jul', 'm7', 'm07', 'sum7', 'iyul', 'июль'] },
+  { monthIdx: 8, keys: ['month8', 'month08', 'month_8', 'august', 'augustsum', 'aug', 'm8', 'm08', 'sum8', 'avgust', 'август'] },
+  { monthIdx: 9, keys: ['month9', 'month09', 'month_9', 'september', 'septembersum', 'sep', 'm9', 'm09', 'sum9', 'sentyabr', 'сентябрь'] },
+  { monthIdx: 10, keys: ['month10', 'month_10', 'october', 'octobersum', 'oct', 'm10', 'sum10', 'oktyabr', 'октябрь'] },
+  { monthIdx: 11, keys: ['month11', 'month_11', 'november', 'novembersum', 'nov', 'm11', 'sum11', 'noyabr', 'ноябрь'] },
+  { monthIdx: 12, keys: ['month12', 'month_12', 'december', 'decembersum', 'dec', 'm12', 'sum12', 'dekabr', 'декабр', 'декабрь'] },
 ];
+
+/**
+ * Extracts a numeric amount from a raw UzASBO cell value, supporting plain numbers,
+ * formatted strings ("-520 337,00"), AND nested UzASBO objects such as `{ sum: -520337 }`
+ * (returned by `BudgetRegistery/GetTable` and certain `TreasBudget/Get/{id}` payloads).
+ */
+export function extractNumericCell(val: unknown): number {
+  if (val === null || val === undefined) return 0;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') return parseNumber(val);
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    const o = val as Record<string, unknown>;
+    for (const k of [
+      'sum',
+      'Sum',
+      'amount',
+      'Amount',
+      'value',
+      'Value',
+      'delta',
+      'Delta',
+      'totalSum',
+      'TotalSum',
+      'changeSum',
+      'planSum',
+      'budgetSum',
+      'summa',
+    ]) {
+      if (o[k] !== undefined && o[k] !== null) {
+        return extractNumericCell(o[k]);
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * Extracts kindergarten number (1..99) from Uzbek/Cyrillic UzASBO organization names
+ * such as "5-сон МТМ", "5-son MTM", "2- МТМ", "12-DMTT".
+ */
+export function parseOrgNumberFromName(name: string): number | null {
+  const s = String(name || '').trim();
+  if (!s) return null;
+  const lead = s.match(/^\s*(\d{1,3})\s*[-–—]?\s*(?:сон|son|мтм|mtm|дмтт|dmtt|мтт|mtt)/i);
+  if (lead) return Number(lead[1]);
+  const anyNum = s.match(/(?:^|\s)(\d{1,3})\s*[-–—]?\s*(?:сон|son|мтм|mtm|дмтт|dmtt|мтт|mtt)/i);
+  if (anyNum) return Number(anyNum[1]);
+  return null;
+}
 
 function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<number, number> {
   const monthly: Record<number, number> = {};
@@ -147,7 +208,7 @@ function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<numbe
   if (obj.monthlyDeltas && typeof obj.monthlyDeltas === 'object' && !Array.isArray(obj.monthlyDeltas)) {
     for (const [k, v] of Object.entries(obj.monthlyDeltas as Record<string, unknown>)) {
       const m = Number(k);
-      const val = round2(parseNumber(v));
+      const val = round2(extractNumericCell(v));
       if (m >= 1 && m <= 12 && Math.abs(val) > 0.001) {
         monthly[m] = val;
       }
@@ -159,19 +220,20 @@ function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<numbe
   if (Array.isArray(arr)) {
     arr.forEach((item, idx) => {
       if (typeof item === 'number' || typeof item === 'string') {
-        const val = round2(parseNumber(item));
+        const val = round2(extractNumericCell(item));
         if (idx < 12 && Math.abs(val) > 0.001) monthly[idx + 1] = val;
       } else if (item && typeof item === 'object') {
         const mo = item as Record<string, unknown>;
         const mIdx = Number(mo.month ?? mo.monthId ?? mo.monthNumber ?? idx + 1);
-        const val = round2(parseNumber(mo.amount ?? mo.sum ?? mo.delta ?? mo.value ?? 0));
+        const val = round2(extractNumericCell(mo.amount ?? mo.sum ?? mo.delta ?? mo.value ?? mo));
         if (mIdx >= 1 && mIdx <= 12 && Math.abs(val) > 0.001) monthly[mIdx] = val;
       }
     });
     if (Object.keys(monthly).length > 0) return monthly;
   }
 
-  // Exact match for TreasBudget/Get/{id} tables (`january`..`december`) as well as `month1`..`month12`
+  // Exact match for TreasBudget/Get/{id}, BudgetRegistery/Get/{id}, & BudgetRegistery/GetTable
+  // Supports both plain numbers (`november: -520337`) AND nested objects (`november: { sum: -520337 }`)
   const lowerMap = new Map<string, unknown>();
   for (const [k, v] of Object.entries(obj)) {
     lowerMap.set(k.toLowerCase(), v);
@@ -179,7 +241,7 @@ function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<numbe
   for (const cand of MONTH_FIELD_CANDIDATES) {
     for (const key of cand.keys) {
       if (lowerMap.has(key)) {
-        const val = round2(parseNumber(lowerMap.get(key)));
+        const val = round2(extractNumericCell(lowerMap.get(key)));
         if (Math.abs(val) > 0.001) {
           monthly[cand.monthIdx] = val;
         }
@@ -190,7 +252,9 @@ function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<numbe
 
   if (Object.keys(monthly).length === 0 && (obj.monthIdx || obj.month)) {
     const mIdx = Number(obj.monthIdx ?? obj.month);
-    const val = round2(parseNumber(obj.delta ?? obj.amount ?? obj.sum ?? obj.docSum ?? obj.totalSum ?? 0));
+    const val = round2(
+      extractNumericCell(obj.delta ?? obj.amount ?? obj.sum ?? obj.docSum ?? obj.totalSum ?? 0)
+    );
     if (mIdx >= 1 && mIdx <= 12 && Math.abs(val) > 0.001) {
       monthly[mIdx] = val;
     }
@@ -199,52 +263,236 @@ function extractMonthlyDeltasFromRow(obj: Record<string, unknown>): Record<numbe
   return monthly;
 }
 
-function extractLinesFromDocObject(rawDoc: Record<string, unknown>): BudgetChangeLine[] {
-  const detail = rawDoc.detail as Record<string, unknown> | undefined;
-  const candidates = [
+/**
+ * Parses UzASBO `POST /api/fin/BudgetRegistery/GetTable` response into a sorted list of
+ * per-kindergarten (`organization`, e.g. "5-сон МТМ") 12-month delta rows.
+ */
+export function parseBudgetRegisteryOrgTable(rawTable: unknown): BudgetOrgAllocation[] {
+  let rows: unknown[] = [];
+  if (Array.isArray(rawTable)) {
+    rows = rawTable;
+  } else if (rawTable && typeof rawTable === 'object') {
+    const o = rawTable as Record<string, unknown>;
+    const cand = o.rows ?? o.data ?? o.tables ?? o.items ?? o.result ?? o.list;
+    if (Array.isArray(cand)) {
+      rows = cand;
+    } else if (cand && typeof cand === 'object') {
+      const inner = cand as Record<string, unknown>;
+      const nested = inner.rows ?? inner.data ?? inner.tables ?? inner.items;
+      if (Array.isArray(nested)) rows = nested;
+    }
+  }
+
+  const byOrg = new Map<string, BudgetOrgAllocation>();
+  for (const entry of rows) {
+    if (!entry || typeof entry !== 'object') continue;
+    const r = entry as Record<string, unknown>;
+    const orgName = String(
+      r.organization ??
+        r.organizationName ??
+        r.orgName ??
+        r.name ??
+        r.shortName ??
+        r.title ??
+        ''
+    ).trim();
+    if (!orgName) continue;
+
+    const monthlyDeltas = extractMonthlyDeltasFromRow(r);
+    const monthsSum = round2(Object.values(monthlyDeltas).reduce((acc, v) => acc + v, 0));
+    const explicitTotal = round2(extractNumericCell(r.totalSum ?? r.annualTotal ?? r.sum ?? 0));
+    const hasNonZeroMonths = Object.keys(monthlyDeltas).length > 0;
+    if (!hasNonZeroMonths && Math.abs(explicitTotal) < 0.005) continue;
+
+    const annualTotal = hasNonZeroMonths ? monthsSum : explicitTotal;
+    const organizationId =
+      r.organizationId !== undefined && r.organizationId !== null
+        ? String(r.organizationId).trim()
+        : r.orgId !== undefined && r.orgId !== null
+          ? String(r.orgId).trim()
+          : undefined;
+    const bogchaNum = parseOrgNumberFromName(orgName);
+
+    const key = orgName.toLowerCase();
+    const prev = byOrg.get(key);
+    if (!prev) {
+      byOrg.set(key, {
+        organization: orgName,
+        ...(organizationId ? { organizationId } : {}),
+        bogchaNum,
+        monthlyDeltas,
+        annualTotal,
+      });
+    } else {
+      for (const [mStr, val] of Object.entries(monthlyDeltas)) {
+        const m = Number(mStr);
+        prev.monthlyDeltas[m] = round2((prev.monthlyDeltas[m] ?? 0) + val);
+        if (Math.abs(prev.monthlyDeltas[m]) < 0.005) delete prev.monthlyDeltas[m];
+      }
+      prev.annualTotal = round2(
+        Object.values(prev.monthlyDeltas).reduce((acc, v) => acc + v, 0)
+      );
+    }
+  }
+
+  return Array.from(byOrg.values()).sort((a, b) => {
+    const an = a.bogchaNum ?? Number.MAX_SAFE_INTEGER;
+    const bn = b.bogchaNum ?? Number.MAX_SAFE_INTEGER;
+    if (an !== bn) return an - bn;
+    return a.organization.localeCompare(b.organization, undefined, { numeric: true });
+  });
+}
+
+function extractExpenseCode7(r: Record<string, unknown>): string {
+  for (const cand of [
+    r.rawCode,
+    r.itemOfExpenseCode,
+    r.expenseCode,
+    r.code,
+    r.sheet,
+    r.itemOfExpense,
+    r.itemOfExpenseName,
+  ]) {
+    if (cand === undefined || cand === null) continue;
+    const str = String(cand).trim();
+    if (!str) continue;
+    const spaced = str.match(/(?:^|\D)(\d{2})\s*(\d{2})\s*(\d{3})(?!\d)/);
+    if (spaced) {
+      const code = `${spaced[1]}${spaced[2]}${spaced[3]}`;
+      if (!code.endsWith('0000')) return code;
+    }
+    const digits = str.replace(/\D/g, '');
+    if (digits.length === 7 && !digits.endsWith('0000')) return digits;
+  }
+  return '';
+}
+
+function collectCandidateRowArrays(rawDoc: Record<string, unknown>): unknown[][] {
+  const result: unknown[][] = [];
+  const seen = new Set<unknown>();
+  const pushArr = (arr: unknown) => {
+    if (Array.isArray(arr) && arr.length > 0 && !seen.has(arr)) {
+      seen.add(arr);
+      result.push(arr);
+    }
+  };
+
+  const detail = rawDoc.detail;
+  if (Array.isArray(detail)) pushArr(detail);
+
+  const dObj =
+    detail && typeof detail === 'object' && !Array.isArray(detail)
+      ? (detail as Record<string, unknown>)
+      : undefined;
+  const dData =
+    dObj?.data && typeof dObj.data === 'object' && !Array.isArray(dObj.data)
+      ? (dObj.data as Record<string, unknown>)
+      : undefined;
+  const dRes =
+    dObj?.result && typeof dObj.result === 'object' && !Array.isArray(dObj.result)
+      ? (dObj.result as Record<string, unknown>)
+      : undefined;
+
+  for (const cand of [
     rawDoc.lines,
     rawDoc.tables,
     rawDoc.items,
     rawDoc.details,
     rawDoc.budgetTables,
     rawDoc.budgetRegisteryTables,
+    rawDoc.treasBudgetTables,
     rawDoc.itemOfExpenses,
     rawDoc.rows,
-    detail?.tables,
-    detail?.items,
-    detail?.budgetRegisteryTables,
-    detail?.rows,
-  ];
+    dObj?.tables,
+    dObj?.table,
+    dObj?.items,
+    dObj?.budgetTables,
+    dObj?.budgetRegisteryTables,
+    dObj?.treasBudgetTables,
+    dObj?.itemOfExpenses,
+    dObj?.rows,
+    dObj?.data,
+    dObj?.result,
+    dData?.tables,
+    dData?.rows,
+    dData?.items,
+    dRes?.tables,
+    dRes?.rows,
+    dRes?.items,
+  ]) {
+    pushArr(cand);
+  }
+
+  // Deep fallback scan inside detail (up to depth 3) for any unknown UzASBO wrapper key
+  const scan = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 3) return;
+    if (Array.isArray(node)) {
+      pushArr(node);
+      return;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k === 'orgTables') continue;
+      if (Array.isArray(v)) {
+        pushArr(v);
+      } else if (v && typeof v === 'object') {
+        scan(v, depth + 1);
+      }
+    }
+  };
+  if (dObj) scan(dObj, 1);
+
+  return result;
+}
+
+function extractLinesFromDocObject(
+  rawDoc: Record<string, unknown>,
+  orgTablesMap?: Record<string, unknown>
+): BudgetChangeLine[] {
+  const candidates = collectCandidateRowArrays(rawDoc);
+  const effectiveOrgTables: Record<string, unknown> | undefined =
+    orgTablesMap ??
+    (rawDoc.orgTables && typeof rawDoc.orgTables === 'object' && !Array.isArray(rawDoc.orgTables)
+      ? (rawDoc.orgTables as Record<string, unknown>)
+      : undefined);
 
   const byCode = new Map<string, BudgetChangeLine>();
 
   for (const cand of candidates) {
-    if (!Array.isArray(cand)) continue;
     for (const row of cand) {
       if (!row || typeof row !== 'object') continue;
       const r = row as Record<string, unknown>;
-      const rawCode = String(
-        r.rawCode ??
-          r.itemOfExpenseCode ??
-          r.expenseCode ??
-          r.code ??
-          r.sheet ??
-          ''
-      ).replace(/\D/g, '');
+      const rawCode = extractExpenseCode7(r);
       if (rawCode.length !== 7 || rawCode.endsWith('0000')) continue;
       const sheet = codeToSheetName(rawCode);
       const title = String(
         r.itemOfExpenseName ?? r.itemOfExpense ?? r.title ?? r.name ?? ''
       ).trim();
       const monthlyDeltas = extractMonthlyDeltasFromRow(r);
-      if (Object.keys(monthlyDeltas).length === 0) continue;
+      const explicitTotal = round2(extractNumericCell(r.totalSum ?? r.annualTotal ?? 0));
+      if (Object.keys(monthlyDeltas).length === 0 && Math.abs(explicitTotal) < 0.005) continue;
+
+      const orgRaw =
+        r.orgAllocations ??
+        r.organizations ??
+        r.orgTable ??
+        effectiveOrgTables?.[rawCode] ??
+        effectiveOrgTables?.[sheet];
+      const orgAllocations = orgRaw ? parseBudgetRegisteryOrgTable(orgRaw) : [];
 
       const existing = byCode.get(sheet);
       if (!existing) {
-        const annualTotal = round2(
-          Object.values(monthlyDeltas).reduce((acc, v) => acc + v, 0)
-        );
-        byCode.set(sheet, { sheet, rawCode, title, monthlyDeltas, annualTotal });
+        const annualTotal =
+          Object.keys(monthlyDeltas).length > 0
+            ? round2(Object.values(monthlyDeltas).reduce((acc, v) => acc + v, 0))
+            : explicitTotal;
+        byCode.set(sheet, {
+          sheet,
+          rawCode,
+          title,
+          monthlyDeltas,
+          annualTotal,
+          ...(orgAllocations.length > 0 ? { orgAllocations } : {}),
+        });
       } else {
         for (const [mStr, val] of Object.entries(monthlyDeltas)) {
           const m = Number(mStr);
@@ -257,6 +505,9 @@ function extractLinesFromDocObject(rawDoc: Record<string, unknown>): BudgetChang
           Object.values(existing.monthlyDeltas).reduce((acc, v) => acc + v, 0)
         );
         if (!existing.title && title) existing.title = title;
+        if (orgAllocations.length > 0 && (!existing.orgAllocations || existing.orgAllocations.length === 0)) {
+          existing.orgAllocations = orgAllocations;
+        }
       }
     }
     if (byCode.size > 0) break;
@@ -356,16 +607,26 @@ export function extractEnteredRegistryMatches(
 
   const registerId = (
     rawTreasId: unknown,
-    meta?: { registryDocId?: string; registryDocNumber?: string; registryStatus?: string }
+    meta?: {
+      asboTreasBudgetId?: string;
+      registryDocId?: string;
+      registryDocNumber?: string;
+      registryStatus?: string;
+      detailLines?: BudgetChangeLine[];
+    }
   ) => {
     const clean = String(rawTreasId ?? '').replace(/\D/g, '').trim();
     if (!clean || clean === '0' || clean.length < 5 || clean.length > 14) return;
     const prev = matches.get(clean);
+    const detailLines =
+      meta?.detailLines && meta.detailLines.length > 0 ? meta.detailLines : prev?.detailLines;
     matches.set(clean, {
       treasBudgetId: clean,
+      asboTreasBudgetId: meta?.asboTreasBudgetId || prev?.asboTreasBudgetId,
       registryDocId: meta?.registryDocId || prev?.registryDocId,
       registryDocNumber: meta?.registryDocNumber || prev?.registryDocNumber,
       registryStatus: meta?.registryStatus || prev?.registryStatus,
+      ...(detailLines && detailLines.length > 0 ? { detailLines } : {}),
     });
   };
 
@@ -383,28 +644,61 @@ export function extractEnteredRegistryMatches(
     }
     if (typeof node !== 'object') return;
     const obj = node as Record<string, unknown>;
+    const detailObj =
+      obj.detail && typeof obj.detail === 'object' && !Array.isArray(obj.detail)
+        ? (obj.detail as Record<string, unknown>)
+        : undefined;
 
     const tid =
       obj.treasBudgetId ??
+      detailObj?.treasBudgetId ??
       obj.treasId ??
+      detailObj?.treasId ??
       obj.treasuryBudgetId ??
       obj.gaznaBudgetId ??
       obj.kaznaBudgetId ??
       obj.kaznaClientBudgetId;
-    if (tid !== undefined && tid !== null && String(tid).trim() !== '' && String(tid).trim() !== '0') {
-      registerId(tid, {
-        registryDocId: obj.id !== undefined ? String(obj.id).trim() : undefined,
+    const asboTid =
+      obj.asboTreasBudgetId ??
+      detailObj?.asboTreasBudgetId ??
+      obj.asboTreasId ??
+      detailObj?.asboTreasId;
+
+    const hasTid = tid !== undefined && tid !== null && String(tid).trim() !== '' && String(tid).trim() !== '0';
+    const hasAsboTid =
+      asboTid !== undefined && asboTid !== null && String(asboTid).trim() !== '' && String(asboTid).trim() !== '0';
+
+    if (hasTid || hasAsboTid) {
+      const detailLines = extractLinesFromDocObject(obj);
+      const cleanAsbo = hasAsboTid ? String(asboTid).replace(/\D/g, '').trim() : undefined;
+      const meta = {
+        asboTreasBudgetId: cleanAsbo,
+        registryDocId:
+          obj.id !== undefined
+            ? String(obj.id).trim()
+            : detailObj?.id !== undefined
+              ? String(detailObj.id).trim()
+              : undefined,
         registryDocNumber:
           obj.docNumber !== undefined && String(obj.docNumber).trim()
             ? String(obj.docNumber).trim()
-            : undefined,
+            : detailObj?.docNumber !== undefined && String(detailObj.docNumber).trim()
+              ? String(detailObj.docNumber).trim()
+              : undefined,
         registryStatus:
           typeof obj.status === 'string' && obj.status.trim()
             ? obj.status.trim()
-            : typeof obj.state === 'string' && obj.state.trim()
-              ? obj.state.trim()
-              : undefined,
-      });
+            : typeof obj.statusName === 'string' && obj.statusName.trim()
+              ? obj.statusName.trim()
+              : typeof obj.state === 'string' && obj.state.trim()
+                ? obj.state.trim()
+                : typeof detailObj?.status === 'string' && detailObj.status.trim()
+                  ? detailObj.status.trim()
+                  : undefined,
+        detailLines,
+      };
+      if (hasTid) registerId(tid, meta);
+      if (hasAsboTid) registerId(asboTid, meta);
     }
 
     for (const key of ['enteredTreasBudgetIds', 'budgetRegistery', 'rows', 'data', 'items', 'children', 'subRows', 'childList']) {
@@ -643,8 +937,28 @@ export function parseMarkazBundleJson(rawJson: unknown): ParsedMarkazBundle {
           const match = (cleanTid && regMatches.get(cleanTid)) || (cleanId && regMatches.get(cleanId)) || null;
           if (match) {
             enteredRegistryCount += 1;
+            let mergedLines = doc.lines;
+            if (match.detailLines && match.detailLines.length > 0) {
+              if (mergedLines.length === 0) {
+                mergedLines = match.detailLines;
+              } else {
+                const regLineBySheet = new Map(match.detailLines.map((l) => [l.sheet, l]));
+                mergedLines = mergedLines.map((line) => {
+                  const rl = regLineBySheet.get(line.sheet);
+                  if (rl?.orgAllocations && rl.orgAllocations.length > 0) {
+                    return {
+                      ...line,
+                      title: line.title || rl.title,
+                      orgAllocations: rl.orgAllocations,
+                    };
+                  }
+                  return line;
+                });
+              }
+            }
             return {
               ...doc,
+              lines: mergedLines,
               alreadyEntered: true,
               registryDocId: match.registryDocId || doc.registryDocId,
               registryDocNumber: match.registryDocNumber || doc.registryDocNumber,
@@ -1312,6 +1626,26 @@ export function createDemoBudgetChangeDocs(): BudgetChangeDoc[] {
           title: 'Tabiiy gaz',
           monthlyDeltas: { 11: -15000000 },
           annualTotal: -15000000,
+          orgAllocations: [
+            {
+              organization: '1-son MTM',
+              bogchaNum: 1,
+              monthlyDeltas: { 11: -5000000 },
+              annualTotal: -5000000,
+            },
+            {
+              organization: '5-son MTM',
+              bogchaNum: 5,
+              monthlyDeltas: { 11: -6000000 },
+              annualTotal: -6000000,
+            },
+            {
+              organization: '9-son MTM',
+              bogchaNum: 9,
+              monthlyDeltas: { 11: -4000000 },
+              annualTotal: -4000000,
+            },
+          ],
         },
       ],
     },

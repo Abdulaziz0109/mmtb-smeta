@@ -66,7 +66,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   });
   const manifest = JSON.parse(files['manifest.json']);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '2.3.0');
+  assert.equal(manifest.version, '2.4.0');
   assert.ok(manifest.permissions.includes('downloads'));
   assert.ok(manifest.permissions.includes('scripting'));
   assert.ok(manifest.permissions.includes('tabs'));
@@ -110,6 +110,9 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
   assert.ok(files['background.js'].includes('/api/treas/TreasBudget/GetList'));
   assert.ok(files['background.js'].includes('/api/treas/TreasBudget/Get/'));
   assert.ok(files['background.js'].includes('/api/fin/BudgetRegistery/GetList'));
+  assert.ok(files['background.js'].includes('/api/fin/BudgetRegistery/Get/'));
+  assert.ok(files['background.js'].includes('/api/fin/BudgetRegistery/GetTable'));
+  assert.ok(files['background.js'].includes('ownerId'));
   assert.ok(files['background.js'].includes('/api/fin/PaymentRegistry/GetList'));
   assert.ok(files['background.js'].includes('/api/adm/Account/GetAuthInfo'));
   assert.ok(files['background.js'].includes('/api/idm/Account/SetOrganization'));
@@ -148,7 +151,7 @@ test('buildExtensionTextFiles & generateChromeExtensionZip produce valid MV3 Chr
     fs.writeFileSync(path.join(extDir, 'content.js'), '// legacy badge');
     const r1 = exportUnpackedExtension(tmpRoot);
     const r2 = exportUnpackedExtension(tmpRoot);
-    assert.equal(r1.version, '2.3.0');
+    assert.equal(r1.version, '2.4.0');
     assert.equal(r1.buildId.length, 12);
     assert.equal(r1.buildId, r2.buildId);
     assert.equal(fs.existsSync(path.join(extDir, 'content.js')), false);
@@ -517,6 +520,150 @@ test('extractEnteredRegistryMatches & parseMarkazBundleJson auto-detect Terilgan
   assert.equal(novMatrix.totalsByMonth[11], 2500000);
   assert.equal(novMatrix.rows[0].entries.length, 1);
 });
+
+test('v2.4 nested { sum } month objects, BudgetRegistery/Get/{id} + GetTable MTT allocations, and asboTreasBudgetId matching', async () => {
+  const {
+    extractNumericCell,
+    parseBudgetRegisteryOrgTable,
+    parseOrgNumberFromName,
+  } = await import('./smetaDistribution');
+  const { sanitizeGaznaDocsForAccountant, filterGaznaDocs } = await import('./gaznaViewHelpers');
+  const { buildAccountantQoldiqSnapshot } = await import('./accountantSnapshot');
+
+  // 1. extractNumericCell handles numbers, spaced strings, and nested UzASBO { sum } objects
+  assert.equal(extractNumericCell(-520337), -520337);
+  assert.equal(extractNumericCell('-520 337,00'), -520337);
+  assert.equal(extractNumericCell({ sum: -520337 }), -520337);
+  assert.equal(extractNumericCell({ sum: '520 337,00' }), 520337);
+  assert.equal(extractNumericCell({ amount: 1200000 }), 1200000);
+  assert.equal(extractNumericCell(null), 0);
+
+  // 2. parseOrgNumberFromName extracts MTT numbers cleanly
+  assert.equal(parseOrgNumberFromName('5-сон МТМ'), 5);
+  assert.equal(parseOrgNumberFromName('2- МТМ'), 2);
+  assert.equal(parseOrgNumberFromName('12-son DMTT'), 12);
+  assert.equal(parseOrgNumberFromName('Markaz apparati'), null);
+
+  // 3. parseBudgetRegisteryOrgTable parses exact Nov/Dec API payload without column shift
+  const orgRows = parseBudgetRegisteryOrgTable([
+    {
+      organization: '5-сон МТМ',
+      organizationId: 5005,
+      november: { sum: -520337 },
+      december: { sum: 520337 },
+      totalSum: 0,
+    },
+    {
+      organization: '2- МТМ',
+      organizationId: 5002,
+      november: { sum: -100000 },
+      december: { sum: 100000 },
+      totalSum: 0,
+    },
+  ]);
+  assert.equal(orgRows.length, 2);
+  // Sorted numerically by bogchaNum (2 before 5)
+  assert.equal(orgRows[0].bogchaNum, 2);
+  assert.equal(orgRows[0].organization, '2- МТМ');
+  assert.equal(orgRows[1].bogchaNum, 5);
+  assert.equal(orgRows[1].monthlyDeltas[11], -520337);
+  assert.equal(orgRows[1].monthlyDeltas[12], 520337);
+  assert.equal(orgRows[1].annualTotal, 0);
+
+  // 4. parseMarkazBundleJson links via asboTreasBudgetId + hydrates missing TreasBudget lines + attaches MTT orgAllocations
+  const bundle = parseMarkazBundleJson({
+    type: 'uzasbo_markaz_bundle',
+    year: 2026,
+    treasBudgets: [
+      {
+        header: {
+          id: 2250355,
+          docNumber: '301573291',
+          treasBudgetId: 301573291,
+          dateOn: '18.11.2026',
+          totalSum: 0,
+        },
+        detail: null, // Simulates empty TreasBudget detail — must hydrate from BudgetRegistery/Get/3393157!
+      },
+    ],
+    budgetRegistery: {
+      rows: [
+        {
+          id: 3393157,
+          docNumber: '389',
+          statusName: "To'langan",
+          detail: {
+            id: 3393157,
+            asboTreasBudgetId: 2250355,
+            treasBudgetId: 301573291,
+            tables: [
+              {
+                itemOfExpenseCode: '4252110',
+                itemOfExpense: 'Tovar-moddiy zaxiralar',
+                november: { sum: -520337 },
+                december: { sum: 520337 },
+                totalSum: 0,
+              },
+              {
+                itemOfExpenseCode: '4354970',
+                november: { sum: -679663 },
+                december: { sum: -520337 },
+                totalSum: -1200000,
+              },
+              {
+                itemOfExpenseCode: '4821140',
+                november: { sum: 1200000 },
+                december: { sum: 0 },
+                totalSum: 1200000,
+              },
+            ],
+          },
+          orgTables: {
+            '4252110': [
+              {
+                organization: '5-сон МТМ',
+                november: { sum: -520337 },
+                december: { sum: 520337 },
+                totalSum: 0,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+
+  assert.equal(bundle.budgetDocs.length, 1);
+  const doc = bundle.budgetDocs[0];
+  assert.equal(doc.alreadyEntered, true);
+  assert.equal(doc.registryDocId, '3393157');
+  assert.equal(doc.lines.length, 3);
+  const line4252 = doc.lines.find((l) => l.sheet === '42 52 110')!;
+  assert.equal(line4252.monthlyDeltas[11], -520337);
+  assert.equal(line4252.monthlyDeltas[12], 520337);
+  assert.equal(line4252.orgAllocations?.length, 1);
+  assert.equal(line4252.orgAllocations?.[0].organization, '5-сон МТМ');
+  assert.equal(line4252.orgAllocations?.[0].monthlyDeltas[11], -520337);
+
+  // 5. Sanitized Accountant view & search query preserve and find MTT orgAllocations
+  const accViews = sanitizeGaznaDocsForAccountant(bundle.budgetDocs);
+  assert.equal(accViews[0].lines[0].orgAllocations?.length, 1);
+  assert.equal(filterGaznaDocs(accViews, { query: '5-сон' }).length, 1);
+
+  const snap = buildAccountantQoldiqSnapshot(
+    null,
+    [],
+    DEFAULT_BOGCHALAR,
+    2026,
+    11,
+    {},
+    '2026-11-24T12:00:00.000Z',
+    undefined,
+    bundle.budgetDocs
+  );
+  assert.equal(snap.gaznaDocs?.[0].lines[0].orgAllocations?.[0].organization, '5-сон МТМ');
+});
+
 
 
 
