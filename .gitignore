@@ -8,5 +8,6 @@ coverage/
 !.env.example
 .data/
 MMTB_UzASBO_Extension/
+.playwright-cli/
 
 

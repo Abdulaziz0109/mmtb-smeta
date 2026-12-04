@@ -238,6 +238,8 @@ function Stop-MmtbServer {
   Save-PidFile -NodePid 0
 }
 
+$script:LastFailedRemoteHash = ""
+
 function Check-And-UpdateFromGitHub {
   if (-not $HasGit) { return }
   try {
@@ -266,10 +268,19 @@ function Check-And-UpdateFromGitHub {
 
       $pullCode = Run-HiddenCmd "git" "pull --ff-only origin $Branch"
       if ($pullCode -ne 0) {
-        Write-Log "git pull --ff-only bajarilmadi (mahalliy o'zgarishlar bo'lishi mumkin). Eski server ishlashda davom etadi." "ERROR"
-        Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "Git pull xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
-        return
+        Write-Log "git pull --ff-only bajarilmadi - origin/$Branch ga xavfsiz sinxron qilinmoqda (.data va .env saqlanadi)..." "WARN"
+        $resetCode = Run-HiddenCmd "git" "reset --hard origin/$Branch"
+        if ($resetCode -ne 0) {
+          Write-Log "git reset --hard origin/$Branch ham bajarilmadi. Eski server ishlashda davom etadi." "ERROR"
+          if ($script:LastFailedRemoteHash -ne $remoteHash) {
+            $script:LastFailedRemoteHash = $remoteHash
+            Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "Git sinxronlash xatolik berdi (.data/server-runner.log ni ko'ring). Eski server ishlashda davom etmoqda." -Icon "Error"
+          }
+          return
+        }
+        Write-Log "GitHub versiyasiga xavfsiz o'tildi (origin/$Branch)." "OK"
       }
+      $script:LastFailedRemoteHash = ""
       $localHash = (& git rev-parse HEAD 2>$null).Trim()
     } else {
       Write-Log "Oldingi yig'ish yakunlanmagan edi ($($localHash.Substring(0,7))). Qayta yig'ilmoqda..." "WARN"
@@ -280,7 +291,10 @@ function Check-And-UpdateFromGitHub {
       $instCode = Run-HiddenCmd "npm" "install"
       if ($instCode -ne 0) {
         Write-Log "npm install xatolik berdi. Restart bekor qilindi." "ERROR"
-        Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm install xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
+        if ($script:LastFailedRemoteHash -ne $remoteHash) {
+          $script:LastFailedRemoteHash = $remoteHash
+          Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm install xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
+        }
         return
       }
     }
@@ -289,7 +303,10 @@ function Check-And-UpdateFromGitHub {
     $buildCode = Run-HiddenCmd "npm" "run build"
     if ($buildCode -ne 0) {
       Write-Log "npm run build xatolik berdi. Eski server ishlashda davom etadi." "ERROR"
-      Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm run build xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
+      if ($script:LastFailedRemoteHash -ne $remoteHash) {
+        $script:LastFailedRemoteHash = $remoteHash
+        Show-WindowsNotice -Title "MMTB Smeta yangilanmadi" -Message "npm run build xatolik berdi. Eski server ishlashda davom etmoqda." -Icon "Error"
+      }
       return
     }
 
