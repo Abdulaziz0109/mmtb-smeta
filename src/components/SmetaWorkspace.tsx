@@ -2,12 +2,16 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Database,
   FileSpreadsheet,
   FileText,
+  FolderSync,
   FolderUp,
+  RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
 } from 'lucide-react';
 import {
   ClassificationRule,
@@ -24,6 +28,7 @@ import {
 } from '../lib/smetaEngine';
 
 interface SmetaWorkspaceProps {
+  activeYear?: number;
   smetaInfo: SmetaWorkbookInfo | null;
   paymentRecords: PaymentOrderRow[];
   paymentWarnings: string[];
@@ -39,6 +44,13 @@ interface SmetaWorkspaceProps {
   sheetsToCreate: string[];
   totalNewCash: number;
   unrecognizedPayments: PaymentOrderRow[];
+  syncConnected?: boolean;
+  syncWatching?: boolean;
+  syncFolderLabel?: string | null;
+  isSyncScanning?: boolean;
+  lastSyncCheckAt?: string | null;
+  onSyncNow?: () => void;
+  onOpenExtension?: () => void;
   onUploadSmeta: (file: File) => void;
   onUploadPayments: (files: FileList) => void;
   onUploadSorovnomalar: (files: FileList) => void;
@@ -52,6 +64,7 @@ interface SmetaWorkspaceProps {
 }
 
 export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
+  activeYear = 2026,
   smetaInfo,
   paymentRecords,
   paymentWarnings,
@@ -66,6 +79,13 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
   sheetsToCreate,
   totalNewCash,
   unrecognizedPayments,
+  syncConnected = false,
+  syncWatching = false,
+  syncFolderLabel = null,
+  isSyncScanning = false,
+  lastSyncCheckAt = null,
+  onSyncNow,
+  onOpenExtension,
   onUploadSmeta,
   onUploadPayments,
   onUploadSorovnomalar,
@@ -86,6 +106,7 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
   const [sheetFilter, setSheetFilter] = useState('ALL');
   const [draftCodes, setDraftCodes] = useState<Record<string, string>>({});
   const [saveToDict, setSaveToDict] = useState<Record<string, boolean>>({});
+  const [showManualFallback, setShowManualFallback] = useState(false);
 
   const availableChangeSheets = useMemo(() => {
     return Array.from(new Set(changes.map((c) => c.sheet))).sort();
@@ -116,7 +137,7 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
   const isEmpty = !smetaInfo && paymentRecords.length === 0 && sorovnomalar.length === 0;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-4">
       {/* Hidden native file inputs */}
       <input
         ref={smetaInputRef}
@@ -155,120 +176,188 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
         }}
       />
 
-      {/* Top Hero / Empty Onboarding Strip when nothing is loaded yet */}
-      {isEmpty && (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 lg:p-8 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-          <div className="max-w-2xl space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-              32 ta bog‘cha smeta va kassa hisobini avtomatik yig‘ish
+      {/* 1. Annual Master Smeta Panel — The ONLY file uploaded from laptop (once per fiscal year) */}
+      {!smetaInfo ? (
+        <section
+          aria-label="Yillik asosiy Smeta faylini yuklash"
+          className="bg-white border border-[#DCE3EE] rounded-lg p-5 lg:p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5"
+        >
+          <div className="max-w-2xl space-y-1.5">
+            <h1 className="text-lg font-bold tracking-tight text-[#0B1B34]">
+              {activeYear}-yil uchun asosiy Smeta faylini bir marta yuklang
             </h1>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Amaldagi <span className="font-mono text-slate-800">.xlsm</span> smetangizni, UzASBO to‘lov hujjatlarini (<span className="font-mono text-slate-800">.json</span> yoki <span className="font-mono text-slate-800">1.xlsx–35.xlsx</span>) hamda ish haqi so‘rovnomalarini yuklang. Barcha makroslar, formulalar va <span className="font-mono text-slate-800">+/-</span> o‘zgarishlar 100% saqlangan holda faqat tanlangan oy kassalari to‘ldiriladi.
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Noutbukdan faqat <span className="font-mono font-medium text-slate-800">{activeYear}-yil .xlsm / .xlsx</span> Smeta faylingizni bir marta yuklaysiz — barcha makroslar va formulalar saqlanadi. UzASBO to‘lovlari, ish haqi so‘rovnomalari, Forma №2 va G‘azna smetalari Chrome Extension orqali avtomatik keladi; yangi yil boshida esa yangi yil Smetasini yuklab davom etasiz.
             </p>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => smetaInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Smeta faylini yuklash (.xlsm / .xlsx)
+            </button>
             <button
               type="button"
               onClick={onLoadDemo}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Database className="w-4 h-4" />
-              Namuna ma’lumotlarni yuklash
+              <Database className="w-3.5 h-3.5 text-[#0F294A]" />
+              Namuna yuklash
             </button>
           </div>
         </section>
-      )}
-
-      {/* 3-Column File Upload Strip (Flat hairline surfaces, no nested cards) */}
-      <section aria-label="Fayllarni yuklash paneli" className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* 1. Master Smeta */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-500">1-qadam · Asosiy fayl</span>
-              <span className={`text-xs font-medium ${smetaInfo ? 'text-emerald-700' : 'text-slate-400'}`}>
-                {smetaInfo ? 'Yuklandi' : 'Kutilmoqda'}
-              </span>
+      ) : (
+        <section
+          aria-label="Yuklangan yillik Smeta holati"
+          className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-md bg-[#EEF4FF] border border-[#DCE3EE] flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-4 h-4 text-[#0F294A]" />
             </div>
-            <h2 className="text-base font-semibold text-slate-900">Amaldagi Smeta (.xlsm / .xlsx)</h2>
-            {smetaInfo ? (
-              <p className="text-xs text-slate-600 font-mono truncate" title={smetaInfo.fileName}>
-                {smetaInfo.fileName} · {smetaInfo.sheetNames.length} ta varaq
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                <span className="font-bold text-[#0B1B34]">{activeYear}-yil Smetasi</span>
+                <span className="text-slate-300">·</span>
+                <span className="font-mono font-medium text-slate-800 truncate max-w-[320px]" title={smetaInfo.fileName}>
+                  {smetaInfo.fileName}
+                </span>
+                <span className="text-slate-300">·</span>
+                <span className="font-mono text-slate-600 tabular-nums">
+                  {smetaInfo.sheetNames.length} ta varaq
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Yillik asosiy fayl saqlangan · VBA makroslari va barcha formulalar himoyalangan
               </p>
-            ) : (
-              <p className="text-xs text-slate-500">
-                VBA makroslari va barcha formulalar buzilmasdan saqlanadi.
-              </p>
-            )}
+            </div>
           </div>
+
           <button
             type="button"
             onClick={() => smetaInputRef.current?.click()}
-            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <FileSpreadsheet className="w-4 h-4 text-teal-700" />
-            {smetaInfo ? 'Boshqa Smeta tanlash' : 'Smeta faylini tanlash'}
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#0F294A]" />
+            Yangi Smeta yuklash
           </button>
+        </section>
+      )}
+
+      {/* 2. UzASBO Extension Auto-Sync Status Strip (replaces manual 2-step & 3-step upload prompts) */}
+      <section
+        aria-label="UzASBO Extension avto-sinxron holati"
+        className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-3 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-md bg-[#F4F6FA] border border-[#DCE3EE] flex items-center justify-center shrink-0">
+              <FolderSync className="w-4 h-4 text-[#0F294A]" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+                <span className="font-semibold text-[#0B1B34]">UzASBO Extension sinxron</span>
+                <span className="text-slate-300">|</span>
+                <span className="text-slate-600">
+                  To‘lovlar:{' '}
+                  <strong className={`font-mono tabular-nums ${paymentRecords.length > 0 ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {paymentRecords.length} ta
+                  </strong>
+                </span>
+                <span className="text-slate-300">·</span>
+                <span className="text-slate-600">
+                  So‘rovnomalar:{' '}
+                  <strong className={`font-mono tabular-nums ${sorovnomalar.length > 0 ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {sorovnomalar.length} ta
+                  </strong>
+                </span>
+                <span className="text-slate-300">·</span>
+                <span className={`text-[11.5px] font-medium ${syncWatching ? 'text-emerald-700' : 'text-slate-500'}`}>
+                  {syncWatching
+                    ? 'Avto-kuzatish yoqilgan'
+                    : syncFolderLabel
+                      ? `Papka ulangan (${syncFolderLabel})`
+                      : 'Extension orqali avtomatik keladi'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                32 ta MTT to‘lov hujjatlari (IV guruh) va ish haqi so‘rovnomalari (I–II guruh) Chrome kengaytmasi orqali avtomat tushadi{lastSyncCheckAt ? ` · Oxirgi tekshiruv: ${lastSyncCheckAt}` : ''}.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onSyncNow && (
+              <button
+                type="button"
+                onClick={onSyncNow}
+                disabled={isSyncScanning}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#0F294A] ${isSyncScanning ? 'animate-spin' : ''}`} />
+                {syncConnected ? 'Sinxron tekshirish' : 'Extension sozlash'}
+              </button>
+            )}
+
+            {onOpenExtension && syncConnected && (
+              <button
+                type="button"
+                onClick={onOpenExtension}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-[#0B1B34] hover:bg-[#F4F6FA] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                Sozlama
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-expanded={showManualFallback}
+              onClick={() => setShowManualFallback((prev) => !prev)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-500 hover:text-[#0B1B34] hover:bg-[#F4F6FA] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <span>Qo‘lda (zaxira)</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showManualFallback ? 'rotate-180' : ''}`} />
+            </button>
+          </div>
         </div>
 
-        {/* 2. Payment Orders */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-500">2-qadam · IV guruh</span>
-              <span className={`text-xs font-medium tabular-nums ${paymentRecords.length > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>
-                {paymentRecords.length > 0 ? `${paymentRecords.length} ta to‘lov` : 'Kutilmoqda'}
-              </span>
-            </div>
-            <h2 className="text-base font-semibold text-slate-900">To‘lov hujjatlari (JSON / XLSX)</h2>
-            <p className="text-xs text-slate-500">
-              UzASBO <span className="font-mono">uzasbo_32_mtt.json</span> yoki <span className="font-mono">1.xlsx–35.xlsx</span> fayllari. Oy <span className="font-medium text-slate-700">Qabul sanasi</span> dan olinadi.
+        {/* Quiet Collapsible Fallback Drawer — only opened when user explicitly wants manual file selection */}
+        {showManualFallback && (
+          <div className="pt-2.5 border-t border-[#E6ECF4] flex flex-wrap items-center justify-between gap-2.5">
+            <p className="text-[11px] text-slate-500">
+              Faqat kengaytma ishlamagan zaxira holatda fayllarni qo‘lda tanlash:
             </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => payInputRef.current?.click()}
-            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FolderUp className="w-4 h-4 text-teal-700" />
-            {paymentRecords.length > 0 ? 'Qo‘shimcha fayl yuklash' : 'To‘lov fayllarini tanlash'}
-          </button>
-        </div>
-
-        {/* 3. Sorovnomalar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-500">3-qadam · I–II guruh</span>
-              <span className={`text-xs font-medium tabular-nums ${sorovnomalar.length > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>
-                {sorovnomalar.length > 0 ? `${sorovnomalar.length} ta so‘rovnoma` : 'Ixtiyoriy'}
-              </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => payInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 bg-[#F8FAFC] hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <FolderUp className="w-3.5 h-3.5 text-[#0F294A]" />
+                To‘lov fayli (.json / .xlsx)
+              </button>
+              <button
+                type="button"
+                onClick={() => reqInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 bg-[#F8FAFC] hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5 text-[#0F294A]" />
+                So‘rovnoma (.xlsx)
+              </button>
             </div>
-            <h2 className="text-base font-semibold text-slate-900">Ish haqi So‘rovnomalari (.xlsx)</h2>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Avans va Oylik so‘rovnomalari. Siljigan ustunlardan{' '}
-              <span className="font-mono whitespace-nowrap text-slate-700">41 11 100</span>,{' '}
-              <span className="font-mono whitespace-nowrap text-slate-700">47 11 120</span>,{' '}
-              <span className="font-mono whitespace-nowrap text-slate-700">41 11 230</span> va{' '}
-              <span className="font-mono whitespace-nowrap text-slate-700">41 21 100</span> ni avtomat ajratadi.
-            </p>
           </div>
-          <button
-            type="button"
-            onClick={() => reqInputRef.current?.click()}
-            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FileText className="w-4 h-4 text-teal-700" />
-            {sorovnomalar.length > 0 ? 'Yana so‘rovnoma qo‘shish' : 'So‘rovnomalarni tanlash'}
-          </button>
-        </div>
+        )}
       </section>
 
       {/* Month & Rule Controls Strip */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
+      <section className="bg-white border border-[#DCE3EE] rounded-lg p-4 lg:p-5 space-y-4">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">Qaysi oy(lar) kassasi yangilansin?</h2>
+            <h2 className="text-sm font-semibold text-[#0B1B34]">Qaysi oy(lar) kassasi yangilansin?</h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Faqat belgilangan oylardagi Kassa, Avans va Oylik kataklari yangilanadi; oldingi oylar va +/- ustunlarga tegilmaydi.
             </p>
@@ -277,7 +366,7 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
             <button
               type="button"
               onClick={onClearWorkspace}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-[#F4F6FA] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Tozalash
@@ -296,10 +385,10 @@ export const SmetaWorkspace: React.FC<SmetaWorkspaceProps> = ({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onToggleMonth(mNum)}
-                className={`px-2 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'bg-teal-700 text-white border-teal-700'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    ? 'bg-[#0F294A] text-white border-[#0F294A]'
+                    : 'bg-white text-slate-700 border-[#DCE3EE] hover:bg-[#F4F6FA]'
                 }`}
               >
                 {mName}

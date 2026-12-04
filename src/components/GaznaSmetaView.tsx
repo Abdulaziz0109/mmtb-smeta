@@ -61,6 +61,11 @@ interface GaznaSmetaViewProps {
   smetaInfo?: SmetaWorkbookInfo | null;
   /** Economist-only kindergartens registry for automatic Reestr MTT comparison */
   bogchalar?: KindergartenInfo[];
+  syncConnected?: boolean;
+  syncWatching?: boolean;
+  isSyncScanning?: boolean;
+  onSyncNow?: () => void;
+  onOpenExtension?: () => void;
   onImportMarkazJson?: (file: File) => void;
   onToggleDocEntered?: (docId: string) => void;
   onApplyRegistryMatches?: (
@@ -90,6 +95,11 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   accountGroups = [],
   smetaInfo = null,
   bogchalar = [],
+  syncConnected = false,
+  syncWatching = false,
+  isSyncScanning = false,
+  onSyncNow,
+  onOpenExtension,
   onImportMarkazJson,
   onToggleDocEntered,
   onApplyRegistryMatches,
@@ -115,6 +125,7 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
   const [copiedTextToast, setCopiedTextToast] = useState<string | null>(null);
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
   const [exportToast, setExportToast] = useState<string | null>(null);
+  const [showManualTools, setShowManualTools] = useState<boolean>(false);
   const [showRegistryDrawer, setShowRegistryDrawer] = useState<boolean>(false);
   const [registryInputText, setRegistryInputText] = useState<string>('');
   const [markUnmatchedPending, setMarkUnmatchedPending] = useState<boolean>(true);
@@ -554,34 +565,84 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
             )}
           </div>
 
-          {role === 'economist' && onApplyRegistryMatches && docs.length > 0 && (
+          {role === 'economist' && onSyncNow && (
             <button
               type="button"
-              onClick={() => setShowRegistryDrawer((prev) => !prev)}
-              aria-expanded={showRegistryDrawer}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
-                showRegistryDrawer
-                  ? 'text-[#0B1B34] bg-[#EEF4FF] border-[#93B4E8]'
-                  : 'text-[#0B1B34] bg-white hover:bg-[#F4F6FA] border-[#DCE3EE]'
-              }`}
+              onClick={onSyncNow}
+              disabled={isSyncScanning}
+              title={syncWatching ? 'Avto-kuzatish faol — hozir tekshirish' : 'Sinxron papkani tekshirish'}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
-              <ClipboardCheck className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
-              <span>Reestrdan tekshirish</span>
+              <RefreshCw className={`w-3.5 h-3.5 text-[#0F294A] shrink-0 ${isSyncScanning ? 'animate-spin' : ''}`} />
+              <span>{syncConnected ? 'Sinxron' : 'Extension'}</span>
             </button>
           )}
 
-          {role === 'economist' && onImportMarkazJson && (
+          {role === 'economist' && (onImportMarkazJson || onApplyRegistryMatches) && (
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              aria-expanded={showManualTools}
+              onClick={() => setShowManualTools((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 text-[11.5px] font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                showManualTools || showRegistryDrawer
+                  ? 'text-[#0B1B34] bg-[#EEF4FF] border-[#93B4E8]'
+                  : 'text-slate-600 bg-white hover:bg-[#F4F6FA] border-[#DCE3EE]'
+              }`}
             >
-              <FileJson className="w-3.5 h-3.5 shrink-0" />
-              <span>Markaz JSON yuklash</span>
+              <span>Qo‘lda (zaxira)</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showManualTools ? 'rotate-180' : ''}`} />
             </button>
           )}
         </div>
       </section>
+
+      {/* Quiet Collapsible Economist Fallback Bar — Manual JSON / Registry Paste */}
+      {role === 'economist' && showManualTools && (
+        <section
+          aria-label="Qo‘lda zaxira amallari"
+          className="bg-white border border-[#DCE3EE] rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <p className="text-[11.5px] text-slate-500">
+            Ma’lumotlar odatda Chrome Extension orqali avtomatik keladi. Zaxira holatda qo‘lda yuklash yoki reestrdan tekshirish:
+          </p>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onApplyRegistryMatches && docs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowRegistryDrawer((prev) => !prev)}
+                aria-expanded={showRegistryDrawer}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                  showRegistryDrawer
+                    ? 'text-[#0B1B34] bg-[#EEF4FF] border-[#93B4E8]'
+                    : 'text-[#0B1B34] bg-[#F8FAFC] hover:bg-[#EEF4FF] border-[#DCE3EE]'
+                }`}
+              >
+                <ClipboardCheck className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                <span>Reestrdan tekshirish</span>
+              </button>
+            )}
+            {onImportMarkazJson && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F8FAFC] hover:bg-[#EEF4FF] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <FileJson className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                <span>Markaz JSON yuklash</span>
+              </button>
+            )}
+            {onOpenExtension && (
+              <button
+                type="button"
+                onClick={onOpenExtension}
+                className="inline-flex items-center gap-1 px-2 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-[#0B1B34] whitespace-nowrap cursor-pointer"
+              >
+                Extension sozlamasi →
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Economist-only inline Smetalar reestri matcher drawer */}
       {role === 'economist' && onApplyRegistryMatches && showRegistryDrawer && docs.length > 0 && (
@@ -695,15 +756,17 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
       )}
 
       {docs.length === 0 ? (
-        <section className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
-          <div className="space-y-1.5 max-w-lg mx-auto">
-            <h2 className="text-base font-semibold text-slate-900">
-              {year}-yil uchun G‘azna-klient smeta o‘zgarishlari hali yuklanmagan
+        <section className="bg-white border border-[#DCE3EE] rounded-lg p-8 lg:p-10 text-center space-y-4">
+          <div className="space-y-1.5 max-w-xl mx-auto">
+            <h2 className="text-base font-semibold text-[#0B1B34]">
+              {role === 'accountant'
+                ? `${year}-yil uchun G‘azna-klient smetalari hali kiritilmagan`
+                : `${year}-yil G‘azna-klient smetalari Chrome Extension orqali avtomatik keladi`}
             </h2>
             <p className="text-xs text-slate-500 leading-relaxed">
               {role === 'accountant'
-                ? 'Iqtisodchi UzASBO Markaz ma’lumotlarini yuklagach, barcha G‘azna smeta hujjatlari va 12 oylik o‘zgarishlar bu yerda avtomatik ko‘rinadi.'
-                : 'Chrome kengaytmasi («1. Markazni yuklash») orqali olingan uzasbo_markaz_*.json faylini yuklang — u ham sizga, ham Buxgalter kabinetiga bir zumda chiqadi.'}
+                ? 'Iqtisodchi UzASBO Markaz ma’lumotlarini sinxronlagach, barcha G‘azna smeta hujjatlari va 12 oylik o‘zgarishlar bu yerda avtomatik ko‘rinadi.'
+                : 'UzASBO Markaz profilida kengaytmaning «1. Markazni yuklash» tugmasini bossangiz, barcha G‘azna hujjatlari va Smetalar reestri MTT taqsimoti avtomatik shu yerga hamda Buxgalter kabinetiga tushadi.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -711,33 +774,45 @@ export const GaznaSmetaView: React.FC<GaznaSmetaViewProps> = ({
               <button
                 type="button"
                 onClick={onRefreshAccountant}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Yangilash</span>
               </button>
             )}
-            {role === 'economist' && onImportMarkazJson && (
+            {role === 'economist' && onSyncNow && (
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer"
+                onClick={onSyncNow}
+                disabled={isSyncScanning}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer disabled:opacity-60"
               >
-                <FileJson className="w-3.5 h-3.5" />
-                <span>Markaz JSON yuklash</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncScanning ? 'animate-spin' : ''}`} />
+                <span>{syncConnected ? 'Sinxron papkani tekshirish' : 'Extension sozlamasiga o‘tish'}</span>
               </button>
             )}
             {role === 'economist' && onLoadDemo && (
               <button
                 type="button"
                 onClick={onLoadDemo}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-[#F4F6FA] border border-[#DCE3EE] rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors cursor-pointer"
               >
                 <Database className="w-3.5 h-3.5 text-[#0F294A]" />
                 <span>Namuna bilan sinash</span>
               </button>
             )}
           </div>
+          {role === 'economist' && onImportMarkazJson && (
+            <div>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="text-[11.5px] text-slate-500 hover:text-[#0F294A] underline underline-offset-2 cursor-pointer"
+              >
+                yoki Markaz JSON faylini qo‘lda tanlash (zaxira)
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         <>

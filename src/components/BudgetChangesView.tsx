@@ -8,6 +8,7 @@ import {
   Lightbulb,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
   Trash2,
   X,
@@ -33,6 +34,11 @@ interface BudgetChangesViewProps {
   docs: BudgetChangeDoc[];
   plans: Record<string, MttRedistributionPlan>;
   paymentRegistryCount?: number;
+  syncConnected?: boolean;
+  syncWatching?: boolean;
+  isSyncScanning?: boolean;
+  onSyncNow?: () => void;
+  onOpenExtension?: () => void;
   onImportMarkazJson: (file: File) => void;
   onAddManualDoc: (doc: BudgetChangeDoc) => void;
   onToggleDocEntered: (docId: string) => void;
@@ -50,6 +56,11 @@ export const BudgetChangesView: React.FC<BudgetChangesViewProps> = ({
   docs,
   plans,
   paymentRegistryCount = 0,
+  syncConnected = false,
+  syncWatching = false,
+  isSyncScanning = false,
+  onSyncNow,
+  onOpenExtension,
   onImportMarkazJson,
   onAddManualDoc,
   onToggleDocEntered,
@@ -365,25 +376,29 @@ export const BudgetChangesView: React.FC<BudgetChangesViewProps> = ({
       />
 
       {/* Header Control Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-        <div className="space-y-1 max-w-2xl">
-          <h1 className="text-lg font-semibold text-slate-900">
+      <section className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-3 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+        <div className="space-y-0.5 max-w-2xl">
+          <h1 className="text-[15px] font-bold text-[#0B1B34]">
             G‘azna-klient smeta o‘zgarishlari va 32 MTT tavsiyaviy taqsimoti
           </h1>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Dastur o‘zgarishlarni hech qachon o‘zicha Smetaga kiritmaydi — faqat qaysi bog‘chalarga qo‘shish yoki qaysilaridan olish maqsadga muvofiqligini <span className="font-medium text-slate-700">tavsiya (Taklif)</span> sifatida ko‘rsatadi. Smetada allaqachon terib bo‘lingan hujjatlarni <span className="font-medium text-slate-700">«Terilgan»</span> deb belgilab qo‘ying.
+          <p className="text-[11.5px] text-slate-500 leading-relaxed">
+            Hujjatlar Chrome Extension orqali avtomatik keladi. Dastur Smetaga o‘zicha kiritmaydi — faqat 32 MTT kesimida <span className="font-medium text-slate-700">tavsiya (Taklif)</span> ko‘rsatadi.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FileJson className="w-4 h-4" />
-            Markaz JSON yuklash
-          </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onSyncNow && (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={isSyncScanning}
+              title={syncWatching ? 'Avto-kuzatish faol' : 'Sinxron papkani tekshirish'}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#0F294A] ${isSyncScanning ? 'animate-spin' : ''}`} />
+              {syncConnected ? 'Sinxron tekshirish' : 'Extension sozlash'}
+            </button>
+          )}
 
           <button
             type="button"
@@ -391,10 +406,19 @@ export const BudgetChangesView: React.FC<BudgetChangesViewProps> = ({
               setShowAddForm((v) => !v);
               setManualError(null);
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-white hover:bg-[#F4F6FA] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
-            {showAddForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4 text-teal-700" />}
-            {showAddForm ? 'Yopish' : 'G‘azna hujjati kiritish'}
+            {showAddForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5 text-[#0F294A]" />}
+            {showAddForm ? 'Yopish' : 'Qo‘lda hujjat kiritish'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-[#0B1B34] bg-white hover:bg-[#F4F6FA] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <FileJson className="w-3.5 h-3.5 text-[#0F294A]" />
+            JSON (zaxira)
           </button>
         </div>
       </section>
@@ -533,31 +557,43 @@ export const BudgetChangesView: React.FC<BudgetChangesViewProps> = ({
       )}
 
       {docs.length === 0 ? (
-        <section className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
-          <div className="space-y-1 max-w-lg mx-auto">
-            <h2 className="text-base font-semibold text-slate-900">
-              G‘azna-klient smeta o‘zgarishlari hali yuklanmagan
+        <section className="bg-white border border-[#DCE3EE] rounded-lg p-8 lg:p-10 text-center space-y-4">
+          <div className="space-y-1.5 max-w-lg mx-auto">
+            <h2 className="text-base font-semibold text-[#0B1B34]">
+              G‘azna-klient o‘zgarishlari Chrome Extension orqali avtomatik keladi
             </h2>
             <p className="text-xs text-slate-500 leading-relaxed">
-              «UzASBO Yuklash → Markaz» skripti orqali olingan <span className="font-mono text-slate-700">uzasbo_markaz_*.json</span> faylini yuklang, G‘azna hujjatini qo‘lda kiriting yoki namuna ma’lumotlarda sinab ko‘ring.
+              Markaz profilida kengaytma orqali «1. Markazni yuklash» tugmasini bossangiz, barcha G‘azna hujjatlari bu yerga avtomatik tushadi va 32 ta bog‘cha bo‘yicha tavsiyaviy taqsimot tayyorlanadi.
             </p>
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
-            >
-              <FileJson className="w-4 h-4" />
-              Markaz JSON yuklash
-            </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {(onSyncNow || onOpenExtension) && (
+              <button
+                type="button"
+                onClick={onSyncNow ?? onOpenExtension}
+                disabled={isSyncScanning}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncScanning ? 'animate-spin' : ''}`} />
+                {syncConnected ? 'Sinxron papkani tekshirish' : 'Extension sozlamasiga o‘tish'}
+              </button>
+            )}
             <button
               type="button"
               onClick={onLoadDemo}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors cursor-pointer"
             >
-              <Database className="w-4 h-4 text-teal-700" />
+              <Database className="w-3.5 h-3.5 text-[#0F294A]" />
               Namuna bilan sinash
+            </button>
+          </div>
+          <div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="text-[11.5px] text-slate-500 hover:text-[#0F294A] underline underline-offset-2 cursor-pointer"
+            >
+              yoki Markaz JSON faylini qo‘lda tanlash (zaxira)
             </button>
           </div>
         </section>

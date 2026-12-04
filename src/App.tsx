@@ -17,7 +17,6 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Table2,
-  Terminal,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -176,7 +175,7 @@ const ECONOMIST_NAV_ITEMS: Array<{ key: NavKey; label: string; icon: React.Compo
   { key: 'changes', label: '32 MTT Taqsimot', icon: ArrowLeftRight },
   { key: 'sverka', label: 'Forma №2 Sverka', icon: FileCheck2 },
   { key: 'forecast', label: 'Kelasi yil prognozi', icon: TrendingUp },
-  { key: 'uzasbo', label: 'UzASBO Yuklash', icon: Terminal },
+  { key: 'uzasbo', label: 'Extension va Sinxron', icon: FolderSync },
   { key: 'registry', label: '32 MTT va Lug‘at', icon: Building2 },
 ];
 
@@ -1885,6 +1884,25 @@ export default function App() {
     },
   };
 
+  const syncConnected = Boolean(browserDirName || isLocalSyncWatching || localSyncExists);
+  const syncWatching = Boolean(isBrowserWatching || isLocalSyncWatching);
+  const syncFolderLabel = browserDirName || (localSyncExists ? localSyncPath : null);
+  const handleQuickSyncNow = () => {
+    let triggered = false;
+    if (browserDirName) {
+      void scanBrowserSyncFolder();
+      triggered = true;
+    }
+    if (isLocalSyncWatching || localSyncExists) {
+      void scanLocalServerSyncFolder(true);
+      triggered = true;
+    }
+    if (!triggered) {
+      setActiveNav('uzasbo');
+    }
+  };
+  const handleOpenExtensionView = () => setActiveNav('uzasbo');
+
   const handleDeleteBudgetDoc = (docId: string) => {
     setBudgetDocs((prev) => prev.filter((d) => d.id !== docId));
     markDataUpdatedNow();
@@ -2598,6 +2616,7 @@ export default function App() {
         <main className="flex-1 p-3.5 lg:p-5 w-full max-w-[1680px] mx-auto">
           {effectiveNav === 'smeta' && role === 'economist' && (
             <SmetaWorkspace
+              activeYear={activeYear}
               smetaInfo={smetaInfo}
               paymentRecords={paymentRecords}
               paymentWarnings={paymentWarnings}
@@ -2613,6 +2632,13 @@ export default function App() {
               sheetsToCreate={computed.sheetsToCreate}
               totalNewCash={computed.totalNewCash}
               unrecognizedPayments={unrecognizedPayments}
+              syncConnected={syncConnected}
+              syncWatching={syncWatching}
+              syncFolderLabel={syncFolderLabel}
+              isSyncScanning={isSyncScanning}
+              lastSyncCheckAt={lastSyncCheckAt}
+              onSyncNow={handleQuickSyncNow}
+              onOpenExtension={handleOpenExtensionView}
               onUploadSmeta={handleUploadSmeta}
               onUploadPayments={handleUploadPayments}
               onUploadSorovnomalar={handleUploadSorovnomalar}
@@ -2678,6 +2704,11 @@ export default function App() {
               }
               smetaInfo={role === 'economist' ? smetaInfo : undefined}
               bogchalar={role === 'economist' ? bogchalar : undefined}
+              syncConnected={role === 'economist' ? syncConnected : undefined}
+              syncWatching={role === 'economist' ? syncWatching : undefined}
+              isSyncScanning={role === 'economist' ? isSyncScanning : undefined}
+              onSyncNow={role === 'economist' ? handleQuickSyncNow : undefined}
+              onOpenExtension={role === 'economist' ? handleOpenExtensionView : undefined}
               onImportMarkazJson={role === 'economist' ? handleImportMarkazJson : undefined}
               onToggleDocEntered={role === 'economist' ? handleToggleBudgetDocEntered : undefined}
               onApplyRegistryMatches={role === 'economist' ? handleApplyRegistryMatches : undefined}
@@ -2701,6 +2732,11 @@ export default function App() {
               docs={budgetDocs}
               plans={redistributionPlans}
               paymentRegistryCount={markazPaymentRegistry.length}
+              syncConnected={syncConnected}
+              syncWatching={syncWatching}
+              isSyncScanning={isSyncScanning}
+              onSyncNow={handleQuickSyncNow}
+              onOpenExtension={handleOpenExtensionView}
               onImportMarkazJson={handleImportMarkazJson}
               onAddManualDoc={handleAddManualBudgetDoc}
               onToggleDocEntered={handleToggleBudgetDocEntered}
@@ -2716,6 +2752,11 @@ export default function App() {
               forma2FileName={forma2FileName}
               checkMonth={checkMonth}
               rows={forma2Rows}
+              syncConnected={syncConnected}
+              syncWatching={syncWatching}
+              isSyncScanning={isSyncScanning}
+              onSyncNow={handleQuickSyncNow}
+              onOpenExtension={handleOpenExtensionView}
               onChangeCheckMonth={setCheckMonth}
               onUploadForma2={handleUploadForma2}
               onLoadDemo={handleLoadDemo}

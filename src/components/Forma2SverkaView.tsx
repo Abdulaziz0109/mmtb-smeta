@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Database, Download, FileSpreadsheet, AlertCircle } from 'lucide-react';
+import { CheckCircle2, Database, Download, FileSpreadsheet, AlertCircle, RefreshCw } from 'lucide-react';
 import { MONTHS_UZ } from '../lib/bogchalar';
 import { Forma2Row, formatMoney, SmetaWorkbookInfo } from '../lib/smetaEngine';
 import { exportForma2ReportExcel } from '../lib/xlsmPatcher';
@@ -9,6 +9,11 @@ interface Forma2SverkaViewProps {
   forma2FileName: string | null;
   checkMonth: number;
   rows: Forma2Row[];
+  syncConnected?: boolean;
+  syncWatching?: boolean;
+  isSyncScanning?: boolean;
+  onSyncNow?: () => void;
+  onOpenExtension?: () => void;
   onChangeCheckMonth: (m: number) => void;
   onUploadForma2: (file: File) => void;
   onLoadDemo: () => void;
@@ -19,6 +24,11 @@ export const Forma2SverkaView: React.FC<Forma2SverkaViewProps> = ({
   forma2FileName,
   checkMonth,
   rows,
+  syncConnected = false,
+  syncWatching = false,
+  isSyncScanning = false,
+  onSyncNow,
+  onOpenExtension,
   onChangeCheckMonth,
   onUploadForma2,
   onLoadDemo,
@@ -69,26 +79,26 @@ export const Forma2SverkaView: React.FC<Forma2SverkaViewProps> = ({
       />
 
       {/* Header Control Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-        <div className="space-y-1 max-w-2xl">
-          <h1 className="text-lg font-semibold text-slate-900">
+      <section className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-3 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+        <div className="space-y-0.5 max-w-2xl">
+          <h1 className="text-[15px] font-bold text-[#0B1B34]">
             Forma №2 bilan umumiy qoldiqni solishtirish (Sverka)
           </h1>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Markaziy g‘azna hisobi (<span className="font-mono whitespace-nowrap">...72035</span>) bo‘yicha <span className="font-medium text-slate-700">Остаток по смете</span> ustuni Smeta faylidagi barcha moddalarning <span className="font-medium text-slate-700">Jami Qoldiq</span> qatori bilan tekshiriladi.
+          <p className="text-[11.5px] text-slate-500 leading-relaxed">
+            Markaziy g‘azna hisobi (<span className="font-mono whitespace-nowrap">...72035</span>) bo‘yicha <span className="font-medium text-slate-700">Остаток по смете</span> ustuni Smeta faylidagi <span className="font-medium text-slate-700">Jami Qoldiq</span> bilan solishtiriladi · Extension orqali avtomatik keladi.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <div className="flex items-center gap-2">
-            <label htmlFor="sverka-month-select" className="text-xs text-slate-500 whitespace-nowrap">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="sverka-month-select" className="text-[11.5px] text-slate-500 whitespace-nowrap">
               Tekshiruv oyi:
             </label>
             <select
               id="sverka-month-select"
               value={checkMonth}
               onChange={(e) => onChangeCheckMonth(Number(e.target.value))}
-              className="px-2.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-teal-600"
+              className="px-2.5 py-1.5 text-xs font-medium bg-[#F8FAFC] border border-[#DCE3EE] rounded-md text-slate-800 focus:outline-none focus:bg-white focus:border-[#0F294A]"
             >
               {MONTHS_UZ.map((m, i) => (
                 <option key={m} value={i + 1}>
@@ -98,22 +108,35 @@ export const Forma2SverkaView: React.FC<Forma2SverkaViewProps> = ({
             </select>
           </div>
 
+          {onSyncNow && (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={isSyncScanning}
+              title={syncWatching ? 'Avto-kuzatish faol' : 'Sinxron papkani tekshirish'}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#0F294A] ${isSyncScanning ? 'animate-spin' : ''}`} />
+              {syncConnected ? 'Sinxron tekshirish' : 'Extension sozlash'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-[#0B1B34] bg-white hover:bg-[#F4F6FA] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
-            <FileSpreadsheet className="w-4 h-4 text-teal-700" />
-            {forma2FileName ? 'Boshqa Forma №2 yuklash' : 'Forma №2 (.xlsx / .json) yuklash'}
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#0F294A]" />
+            Qo‘lda fayl (zaxira)
           </button>
 
           {rows.length > 0 && (
             <button
               type="button"
               onClick={handleExportReport}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Download className="w-4 h-4" />
+              <Download className="w-3.5 h-3.5" />
               Sverkani Excelga yuklash
             </button>
           )}
@@ -121,36 +144,50 @@ export const Forma2SverkaView: React.FC<Forma2SverkaViewProps> = ({
       </section>
 
       {rows.length === 0 ? (
-        <section className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
-          <div className="space-y-1 max-w-md mx-auto">
-            <h2 className="text-base font-semibold text-slate-900">Forma №2 fayli hali yuklanmagan</h2>
+        <section className="bg-white border border-[#DCE3EE] rounded-lg p-8 lg:p-10 text-center space-y-4">
+          <div className="space-y-1.5 max-w-lg mx-auto">
+            <h2 className="text-base font-semibold text-[#0B1B34]">
+              Forma №2 ma’lumotlari Chrome Extension orqali avtomatik keladi
+            </h2>
             <p className="text-xs text-slate-500 leading-relaxed">
-              UzASBO Markaz profilidan olingan <span className="font-mono whitespace-nowrap">uzasbo_markaz_*.json</span> yoki <span className="font-mono whitespace-nowrap">Форма №2 (.xlsx)</span> faylini yuklang — JSON fayl yuklanganda G‘azna-klient smeta o‘zgarishlari ham birga ochiladi.
+              UzASBO Markaz profilida kengaytma orqali «1. Markazni yuklash» tugmasini bossangiz, Forma №2 qoldiqlari va G‘azna smetalari shu sahifaga avtomatik yuklanadi.
             </p>
           </div>
-          <div className="flex items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => inputRef.current?.click()}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              Forma №2 (.xlsx / .json) tanlash
-            </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {(onSyncNow || onOpenExtension) && (
+              <button
+                type="button"
+                onClick={onSyncNow ?? onOpenExtension}
+                disabled={isSyncScanning}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncScanning ? 'animate-spin' : ''}`} />
+                {syncConnected ? 'Sinxron papkani tekshirish' : 'Extension sozlamasiga o‘tish'}
+              </button>
+            )}
             <button
               type="button"
               onClick={onLoadDemo}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors cursor-pointer"
             >
-              <Database className="w-4 h-4 text-teal-700" />
+              <Database className="w-3.5 h-3.5 text-[#0F294A]" />
               Namuna bilan sinash
+            </button>
+          </div>
+          <div>
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="text-[11.5px] text-slate-500 hover:text-[#0F294A] underline underline-offset-2 cursor-pointer"
+            >
+              yoki Forma №2 (.xlsx / .json) faylini qo‘lda tanlash (zaxira)
             </button>
           </div>
         </section>
       ) : (
         <>
           {/* Summary Strip */}
-          <section className="bg-white border border-slate-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+          <section className="bg-white border border-[#DCE3EE] rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#DCE3EE]">
             <div className="p-5">
               <p className="text-xs text-slate-500">Jami tekshirilgan moddalar</p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-1">{stats.total}</p>

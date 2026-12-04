@@ -4,6 +4,7 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   FolderOpen,
@@ -28,6 +29,7 @@ import {
 } from '../lib/uzasboScripts';
 import {
   DEFAULT_SYNC_FOLDER_NAME,
+  EXTENSION_VERSION,
   generateChromeExtensionZip,
   sanitizeSyncSubfolderName,
 } from '../lib/uzasboExtension';
@@ -95,6 +97,7 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
   const [copied, setCopied] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingExtZip, setDownloadingExtZip] = useState(false);
+  const [showLegacyTabs, setShowLegacyTabs] = useState(false);
   const [localPathDraft, setLocalPathDraft] = useState(folderSync.localSyncPath);
   const bookmarkRef = useRef<HTMLAnchorElement | null>(null);
   const manualFolderInputRef = useRef<HTMLInputElement | null>(null);
@@ -282,128 +285,169 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
   const shortAccSuffix = (markazAccountCode.replace(/\D/g, '') || '72035').slice(-5);
 
   return (
-    <div className="space-y-6">
-      <section className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-        <div className="space-y-1.5 max-w-2xl">
-          <h1 className="text-lg font-semibold text-slate-900">
+    <div className="space-y-4">
+      <section className="bg-white border border-[#DCE3EE] rounded-lg px-4 py-3.5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+        <div className="space-y-0.5 max-w-2xl">
+          <h1 className="text-[15px] font-bold text-[#0B1B34]">
             {profileMode === 'extension'
-              ? 'Chrome / Edge Kengaytma va Avto-Papka Integratsiyasi'
+              ? `Chrome / Edge Kengaytma (v${EXTENSION_VERSION}) va Avto-Sinxron`
               : profileMode === 'markaz'
-                ? 'UzASBO Markaz profili — Forma №2, G‘azna smetalari va To‘lovlar'
-                : `UzASBO.uz dan ${bogchalar.length} ta bog‘chani avtomat yuklash`}
+                ? 'Zaxira F12 skript — UzASBO Markaz profili'
+                : `Zaxira F12 skript — ${bogchalar.length} ta MTT`}
           </h1>
-          <p className="text-xs text-slate-600 leading-relaxed">
+          <p className="text-[11.5px] text-slate-500 leading-relaxed">
             {profileMode === 'extension'
-              ? `F12 Console ochmasdan: Chrome/Edge kengaytmasi uzasbo.uz dan fayllarni to‘g‘ridan-to‘g‘ri Downloads/${safeSyncFolder}/ papkasiga yuboradi, bu dastur esa yangi fayl kelganini avtomat aniqlab, Forma №2, G‘azna va Kassa bo‘limlariga ajratib joylaydi.`
+              ? `Saytga fayl yuklab o‘tirmaysiz: Chrome/Edge kengaytmasi uzasbo.uz dan Forma №2, G‘azna smetalari, Smetalar reestri MTT kesimi, 32 MTT to‘lovlari va so‘rovnomalarni avtomatik yuklab, sinxron papka orqali dasturga uzatadi.`
               : profileMode === 'markaz'
-                ? 'Markaz akkauntida (isCentralOrgUser) tanlangan shaxsiy hisobvaraq bo‘yicha Forma №2 JSON/Excel, G‘azna smetalari (TreasBudget/GetList + Get/{id}) va To‘lovlar reestri (PaymentRegistry) bitta faylga yuklanadi.'
-                : 'Brauzer xavfsizlik qoidasi (CORS) sababli begona sayt uzasbo.uz sessiyangizga kira olmaydi. Xohlasangiz Chrome/Edge kengaytmasidan yoki ushbu zaxira F12 / Xatcho‘p skriptidan foydalaning.'}
+                ? 'Faqat kengaytma ishlamagan zaxira holatda Markaz akkauntida (isCentralOrgUser) F12 orqali yuklash.'
+                : 'Faqat kengaytma ishlamagan zaxira holatda 32 ta MTT ma’lumotlarini F12 / Xatcho‘p orqali yuklash.'}
           </p>
         </div>
 
-        {/* Profile Mode Switcher */}
-        <div
-          className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg shrink-0 self-start"
-          role="tablist"
-          aria-label="UzASBO yuklash usuli"
-        >
+        {/* Quiet Legacy Tools Toggle (keeps primary view focused on Extension + Sync) */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start xl:self-center">
+          {profileMode !== 'extension' && (
+            <button
+              type="button"
+              onClick={() => setProfileMode('extension')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Puzzle className="w-3.5 h-3.5" />
+              Kengaytmaga qaytish
+            </button>
+          )}
           <button
             type="button"
-            role="tab"
-            aria-selected={profileMode === 'extension'}
-            onClick={() => setProfileMode('extension')}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              profileMode === 'extension' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Puzzle className="w-3.5 h-3.5 text-teal-700" />
-            Kengaytma + Papka
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileMode === 'markaz'}
+            aria-expanded={showLegacyTabs || profileMode !== 'extension'}
             onClick={() => {
-              setProfileMode('markaz');
-              setCopied(false);
+              if (showLegacyTabs && profileMode !== 'extension') {
+                setProfileMode('extension');
+                setShowLegacyTabs(false);
+              } else {
+                setShowLegacyTabs((prev) => !prev);
+              }
             }}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              profileMode === 'markaz' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-[#0B1B34] bg-[#F4F6FA] hover:bg-[#E7EDF6] border border-[#DCE3EE] rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
-            <Landmark className="w-3.5 h-3.5 text-teal-700" />
-            Markaz (Forma №2 + G‘azna)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileMode === 'mtt32'}
-            onClick={() => {
-              setProfileMode('mtt32');
-              setCopied(false);
-            }}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              profileMode === 'mtt32' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Building2 className="w-3.5 h-3.5 text-teal-700" />
-            32 ta MTT (F12)
+            <Terminal className="w-3.5 h-3.5 text-[#0F294A]" />
+            <span>Zaxira (F12 / Xatcho‘p)</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${
+                showLegacyTabs || profileMode !== 'extension' ? 'rotate-180' : ''
+              }`}
+            />
           </button>
         </div>
       </section>
 
+      {(showLegacyTabs || profileMode !== 'extension') && (
+        <div
+          className="bg-white border border-[#DCE3EE] rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
+          role="tablist"
+          aria-label="Zaxira yuklash usullari"
+        >
+          <span className="text-[11px] text-slate-500">
+            Kundalik ishda Chrome kengaytmasi yetarli — quyidagilar faqat zaxira skriptlar:
+          </span>
+          <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-[#F4F6FA] border border-[#DCE3EE] rounded-md">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={profileMode === 'extension'}
+              onClick={() => setProfileMode('extension')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                profileMode === 'extension' ? 'bg-[#0F294A] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Puzzle className="w-3.5 h-3.5" />
+              Kengaytma + Papka
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={profileMode === 'markaz'}
+              onClick={() => {
+                setProfileMode('markaz');
+                setCopied(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                profileMode === 'markaz' ? 'bg-[#0F294A] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Landmark className="w-3.5 h-3.5" />
+              Markaz (F12)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={profileMode === 'mtt32'}
+              onClick={() => {
+                setProfileMode('mtt32');
+                setCopied(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                profileMode === 'mtt32' ? 'bg-[#0F294A] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              32 ta MTT (F12)
+            </button>
+          </div>
+        </div>
+      )}
+
       {profileMode === 'extension' ? (
-        <div className="space-y-6">
-          {/* Top Grid: 1) Extension v2.0 Builder + 2) Live Folder Watcher */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
-            {/* Step 1: Chrome / Edge Extension v2.0 (2-Button Zero-Config + D:\ Folder Picker) */}
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-xs text-slate-500">
-                    <Puzzle className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    <span>1-qadam · 2 tugmali kengaytma · D: disk papkasini tanlash</span>
+        <div className="space-y-4">
+          {/* Top Grid: 1) Extension v2.4.0 Builder + 2) Live Folder Watcher */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+            {/* Step 1: Chrome / Edge Extension v2.4.0 (2-Button Zero-Config + D:\ Folder Picker) */}
+            <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+              <div className="p-4 border-b border-[#DCE3EE] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <Puzzle className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
+                    <span>1-qadam · 2 tugmali kengaytma · D: disk papkasiga avto-saqlash</span>
                   </div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    MMTB UzASBO Brauzer Kengaytmasi (v2.0)
+                  <h2 className="text-sm font-bold text-[#0B1B34]">
+                    MMTB UzASBO Brauzer Kengaytmasi (v{EXTENSION_VERSION})
                   </h2>
                 </div>
                 <button
                   type="button"
                   disabled={downloadingExtZip}
                   onClick={handleDownloadExtensionZip}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Download className="w-4 h-4" />
-                  {downloadingExtZip ? 'Tayyorlanmoqda...' : 'Kengaytmani v2.0 (.zip) yuklash'}
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingExtZip ? 'Tayyorlanmoqda...' : `Kengaytmani v${EXTENSION_VERSION} (.zip) yuklash`}
                 </button>
               </div>
 
-              {/* Clean Visual Summary of What v2.0 Does Automatically */}
-              <div className="p-5 bg-slate-50/70 border-b border-slate-200 space-y-3">
+              {/* Clean Visual Summary of What v2.4.0 Does Automatically */}
+              <div className="p-4 bg-[#F7F9FC] border-b border-[#DCE3EE] space-y-3">
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Sana, oy, yil va hisob raqamni har safar tanlash shart emas — hammasi <span className="font-semibold text-slate-900">avtomatik</span> aniqlanadi. Kengaytmada atigi <span className="font-semibold text-slate-900">2 ta asosiy tugma</span> bor:
+                  Sana, oy, yil va hisob raqamni har safar tanlash shart emas — hammasi <span className="font-semibold text-[#0B1B34]">avtomatik</span> aniqlanadi. Kengaytmada atigi <span className="font-semibold text-[#0B1B34]">2 ta asosiy tugma</span> bor:
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="p-3 bg-white border border-teal-200 rounded-lg">
-                    <p className="text-xs font-semibold text-teal-900">1. Markazni yuklash</p>
+                  <div className="p-3 bg-white border border-[#DCE3EE] rounded-md">
+                    <p className="text-xs font-semibold text-[#0B1B34]">1. Markazni yuklash</p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Markaz loginida 1 marta bosing — barcha {accountGroups.length} ta hisob raqam bo‘yicha Forma №2, G‘azna va To‘lovlar yuklanadi.
+                      Markaz loginida 1 marta bosing — barcha {accountGroups.length} ta hisob raqam bo‘yicha Forma №2, G‘azna smetalari, Smetalar reestri MTT kesimi va To‘lovlar yuklanadi.
                     </p>
                   </div>
-                  <div className="p-3 bg-white border border-slate-200 rounded-lg">
-                    <p className="text-xs font-semibold text-slate-900">2. 32 ta MTT ni yuklash</p>
+                  <div className="p-3 bg-white border border-[#DCE3EE] rounded-md">
+                    <p className="text-xs font-semibold text-[#0B1B34]">2. 32 ta MTT ni yuklash</p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Bog‘chalar loginida 1 marta bosing — joriy yil to‘lovlari va joriy oy so‘rovnomalari avtomat yuklanadi.
+                      Bog‘chalar loginida 1 marta bosing — joriy yil to‘lovlari va joriy oy ish haqi so‘rovnomalari avtomat yuklanadi.
                     </p>
                   </div>
                 </div>
 
-                <div className="p-3 bg-white border border-slate-200 rounded-lg flex items-start gap-2.5 text-xs">
-                  <HardDrive className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                <div className="p-3 bg-white border border-[#DCE3EE] rounded-md flex items-start gap-2.5 text-xs">
+                  <HardDrive className="w-4 h-4 text-[#0F294A] shrink-0 mt-0.5" />
                   <div>
-                    <p className="font-semibold text-slate-900">D: diskdagi istalgan papkani tanlash</p>
+                    <p className="font-semibold text-[#0B1B34]">D: diskdagi istalgan papkani tanlash</p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
                       Kengaytma ichidagi <span className="font-mono text-slate-700">Papkani tanlash (D:\)</span> tugmasi orqali D: diskda o‘zingiz istagan papkani bir marta belgilaysiz — fayllar har safar to‘g‘ridan-to‘g‘ri o‘sha yerga tushadi.
                     </p>
@@ -412,45 +456,45 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
               </div>
 
               {/* 3-Step Visual Install / Update Guide */}
-              <div className="p-5 space-y-3 text-xs text-slate-600">
-                <p className="font-semibold text-slate-900">O‘rnatish yoki yangilash (20 sekund):</p>
-                <ol className="space-y-2 list-decimal list-inside leading-relaxed">
+              <div className="p-4 space-y-2.5 text-xs text-slate-600">
+                <p className="font-semibold text-[#0B1B34]">O‘rnatish yoki yangilash (20 sekund):</p>
+                <ol className="space-y-1.5 list-decimal list-inside leading-relaxed">
                   <li>
-                    <span className="font-medium text-slate-900">Kengaytmani v2.0 (.zip) yuklash</span> ni bosib, arxivni papkaga oching (agar avvalgi versiya o‘rnatilgan bo‘lsa, eski papka ustidan almashtirib <span className="font-mono text-slate-900">chrome://extensions</span> da yangilash belgisini bosing).
+                    <span className="font-medium text-slate-900">Kengaytmani v{EXTENSION_VERSION} (.zip) yuklash</span> ni bosib, arxivni papkaga oching (avvalgi versiya bo‘lsa, ustidan almashtirib <span className="font-mono text-slate-900">chrome://extensions</span> da yangilang).
                   </li>
                   <li>
                     Tepada <span className="font-medium text-slate-900">MMTB (M)</span> belgisini bosib <span className="font-medium text-slate-900">Papkani tanlash (D:\)</span> orqali D: diskdagi papkangizni belgilang.
                   </li>
                   <li>
-                    <span className="font-mono text-slate-900">uzasbo.uz</span> da Markaz yoki 32 MTT loginiga qarab kerakli tugmani 1 marta bosing — tamom!
+                    <span className="font-mono text-slate-900">uzasbo.uz</span> da Markaz yoki 32 MTT loginiga qarab kerakli tugmani 1 marta bosing — saytga hech narsa yuklash shart emas!
                   </li>
                 </ol>
               </div>
             </section>
 
             {/* Step 2: Automatic Sync Folder Watcher (Browser + Local PC Server) */}
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="p-5 border-b border-slate-200 flex items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-xs text-slate-500">
-                    <FolderSync className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+            <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+              <div className="p-4 border-b border-[#DCE3EE] flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <FolderSync className="w-3.5 h-3.5 text-[#0F294A] shrink-0" />
                     <span>2-qadam · D: diskdagi papkadan yangi fayllarni avtomat o‘qish</span>
                   </div>
-                  <h2 className="text-base font-semibold text-slate-900">
+                  <h2 className="text-sm font-bold text-[#0B1B34]">
                     Sinxron Papka Kuzatuvchisi
                   </h2>
                 </div>
                 {(folderSync.isBrowserWatching || folderSync.isLocalSyncWatching) && (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md whitespace-nowrap">
-                    <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-                    Kuzatilmoqda (3 soniya)
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                    Kuzatilmoqda (3s)
                   </span>
                 )}
               </div>
 
-              <div className="p-5 space-y-4">
-                {/* Mode A: Browser Folder Picker (File System Access API + webkitdirectory fallback) */}
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+              <div className="p-4 space-y-3.5">
+                {/* Mode A: Browser Folder Picker */}
+                <div className="p-3.5 bg-[#F7F9FC] border border-[#DCE3EE] rounded-md space-y-2.5">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
@@ -498,12 +542,12 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       {folderSync.supportsDirectoryPicker && (
                         <button
                           type="button"
                           onClick={folderSync.onConnectBrowserFolder}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0F294A] hover:bg-[#163A66] rounded-md transition-colors cursor-pointer"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
                           D: diskdan papkani ulash (Jonli)
@@ -512,10 +556,9 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
                       <button
                         type="button"
                         onClick={() => manualFolderInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+                        className="text-[11.5px] text-slate-500 hover:text-[#0F294A] underline underline-offset-2 cursor-pointer"
                       >
-                        <FolderSync className="w-3.5 h-3.5 text-teal-700" />
-                        Papka ichidan bir martalik yuklash
+                        yoki papkani bir marta tanlash (zaxira)
                       </button>
                       <input
                         ref={manualFolderInputRef}
@@ -535,10 +578,10 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
                 </div>
 
                 {/* Mode B: Local PC Server Watch Folder (for local Windows/Mac deployment) */}
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+                <div className="p-3.5 bg-[#F7F9FC] border border-[#DCE3EE] rounded-md space-y-2.5">
                   <div>
-                    <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                      <HardDrive className="w-3.5 h-3.5 text-teal-700" />
+                    <p className="text-xs font-semibold text-[#0B1B34] flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-[#0F294A]" />
                       Kompyuter mahalliy papka kuzatuvchisi (Server rejimi)
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
@@ -630,14 +673,14 @@ export const UzasboDownloadView: React.FC<UzasboDownloadViewProps> = ({
           </div>
 
           {/* Bottom Full-Width Card: Auto-Classification & Sync Activity Log */}
-          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <section className="bg-white border border-[#DCE3EE] rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#DCE3EE] flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold text-slate-900">
+                <h2 className="text-sm font-bold text-[#0B1B34]">
                   Avto-ajratish va qabul qilingan fayllar jurnali ({folderSync.syncLogs.length})
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Papkaga tushgan har bir fayl turi avtomat aniqlanadi: Markaz JSON → Forma №2 + G‘azna · 32 MTT JSON → To‘lov + So‘rovnoma · Excel → Forma №2 / So‘rovnoma.
+                  Papkaga tushgan har bir fayl turi avtomat aniqlanadi: Markaz JSON → Forma №2 + G‘azna + Reestr MTT · 32 MTT JSON → To‘lov + So‘rovnoma.
                   {folderSync.lastSyncCheckAt ? ` · Oxirgi tekshiruv: ${folderSync.lastSyncCheckAt}` : ''}
                 </p>
               </div>
